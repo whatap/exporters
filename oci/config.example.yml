@@ -1,0 +1,24 @@
+# Replace the sample IDs, fingerprint and key path locally. Do not commit keys.
+listen_address: 127.0.0.1:9108
+auth:
+  tenancy_ocid: ocid1.tenancy.oc1..exampleuniqueid
+  user_ocid: ocid1.user.oc1..exampleuniqueid
+  fingerprint: "12:34:56:78:90:ab:cd:ef:12:34:56:78:90:ab:cd:ef"
+  private_key_file: /etc/oci_metrics_exporter/oci_api_key.pem
+collection:
+  interval: 5m
+  delay: 3m
+  timeout: 2m
+  max_requests_per_second: 5
+targets:
+  - regions: [ap-seoul-1]
+    compartment_ocid: ocid1.compartment.oc1..exampleuniqueid
+    namespace: oci_lbaas
+    # Run -list.metrics first. Copy the exact names reported in your region.
+    metrics:
+      - name: unhealthyBackendServers
+        statistics: [mean]
+      - name: httpResponses4xx
+        statistics: [sum, max]
+      - name: httpResponses5xx
+        statistics: [sum, max]
