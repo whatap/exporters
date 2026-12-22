@@ -42,9 +42,10 @@ type metricDefinitionResponse struct {
 		LocalizedValue string `json:"localizedValue"`
 		Value          string `json:"value"`
 	} `json:"name"`
-	PrimaryAggregationType string `json:"primaryAggregationType"`
-	ResourceID             string `json:"resourceId"`
-	Unit                   string `json:"unit"`
+	PrimaryAggregationType    string   `json:"primaryAggregationType"`
+	SupportedAggregationTypes []string `json:"supportedAggregationTypes"`
+	ResourceID                string   `json:"resourceId"`
+	Unit                      string   `json:"unit"`
 }
 
 // MetricNamespaceCollectionResponse represents metric namespace response for a given resource from Azure.
@@ -74,14 +75,7 @@ type AzureMetricValueResponse struct {
 				} `json:"name"`
 				Value string `json:"value"`
 			} `json:"metadatavalues"`
-			Data []struct {
-				TimeStamp string  `json:"timeStamp"`
-				Total     float64 `json:"total"`
-				Average   float64 `json:"average"`
-				Minimum   float64 `json:"minimum"`
-				Maximum   float64 `json:"maximum"`
-				Count     float64 `json:"count"`
-			} `json:"data"`
+			Data []metricPoint `json:"data"`
 		} `json:"timeseries"`
 		ID   string `json:"id"`
 		Name struct {
@@ -91,6 +85,17 @@ type AzureMetricValueResponse struct {
 		Type string `json:"type"`
 		Unit string `json:"unit"`
 	} `json:"value"`
+}
+
+// metricPoint is one interval of a time series. Azure leaves out an aggregation
+// that has no value in the interval.
+type metricPoint struct {
+	TimeStamp string   `json:"timeStamp"`
+	Total     *float64 `json:"total"`
+	Average   *float64 `json:"average"`
+	Minimum   *float64 `json:"minimum"`
+	Maximum   *float64 `json:"maximum"`
+	Count     *float64 `json:"count"`
 }
 
 type AzureBatchMetricResponse struct {
@@ -119,6 +124,7 @@ type AzureResource struct {
 	Tags         map[string]string `json:"tags" pretty:"tags"`
 	ManagedBy    string            `json:"managedBy" pretty:"managed_by"`
 	Subscription string            `pretty:"azure_subscription"`
+	Kind         string            `json:"kind"` // not a label
 }
 
 type APIVersionResponse struct {
@@ -192,6 +198,7 @@ type AzureClient struct {
 	accessToken          string
 	accessTokenExpiresOn time.Time
 	APIVersions          APIVersionMap
+	support              *metricSupport
 }
 
 // NewAzureClient returns an Azure client to talk the Azure API
@@ -200,6 +207,7 @@ func NewAzureClient() *AzureClient {
 		client:               &http.Client{},
 		accessToken:          "",
 		accessTokenExpiresOn: time.Time{},
+		support:              newMetricSupport(),
 	}
 }
 
@@ -410,7 +418,7 @@ func (ac *AzureClient) listFromResourceGroup(resourceGroup string, resourceTypes
 	apiVersion := "2018-02-01"
 
 	var filterTypesElements []string
-	for _, filterType := range resourceTypes {
+	for _, filterType := range listedTypes(resourceTypes) {
 		filterTypesElements = append(filterTypesElements, fmt.Sprintf("resourcetype eq '%s'", filterType))
 	}
 	filterTypes := url.QueryEscape(strings.Join(filterTypesElements, " or "))
@@ -427,7 +435,7 @@ func (ac *AzureClient) listFromResourceGroup(resourceGroup string, resourceTypes
 	if err != nil {
 		return nil, fmt.Errorf("Error unmarshalling response body: %v", err)
 	}
-	return data.extendResources(), nil
+	return expandStorageServices(data.extendResources(), resourceTypes), nil
 }
 
 // Returns all resource with the given couple tagname, tagvalue
@@ -456,9 +464,9 @@ func (ac *AzureClient) listByTag(tagName string, tagValue string, types []string
 	}
 
 	if len(types) > 0 {
-		data.Value = data.filterTypesInResourceList(types)
+		data.Value = data.filterTypesInResourceList(listedTypes(types))
 	}
-	return data.extendResources(), nil
+	return expandStorageServices(data.extendResources(), types), nil
 }
 
 func (ac *AzureClient) listAPIVersions() error {
@@ -592,6 +600,16 @@ type batchRequest struct {
 }
 
 func resourceURLFrom(resource string, metricNamespace string, metricNames string, aggregations []string, dimensions []string, top int) string {
+	return metricRequestURL(resource, metricNamespace, metricNames, aggregations, dimensions, top, "")
+}
+
+func metricsPath(resource string) string {
+	return fmt.Sprintf("/subscriptions/%s%s/providers/microsoft.insights/metrics", sc.C.Credentials.SubscriptionID, resource)
+}
+
+// metricRequestURL returns the URL of a metrics request. Without a time grain
+// Azure uses one minute.
+func metricRequestURL(resource string, metricNamespace string, metricNames string, aggregations []string, dimensions []string, top int, grain string) string {
 	apiVersion := "2018-01-01"
 	if len(dimensions) > 0 {
 		// Multi-dimensional metric values need 2019-07-01 or later. Requests
@@ -599,13 +617,7 @@ func resourceURLFrom(resource string, metricNamespace string, metricNames string
 		apiVersion = "2019-07-01"
 	}
 
-	path := fmt.Sprintf(
-		"/subscriptions/%s%s/providers/microsoft.insights/metrics",
-		sc.C.Credentials.SubscriptionID,
-		resource,
-	)
-
-	endTime, startTime := GetTimes()
+	endTime, startTime := metricTimes(grain)
 
 	values := url.Values{}
 	if metricNames != "" {
@@ -617,6 +629,9 @@ func resourceURLFrom(resource string, metricNamespace string, metricNames string
 	filtered := filterAggregations(aggregations)
 	values.Add("aggregation", strings.Join(filtered, ","))
 	values.Add("timespan", fmt.Sprintf("%s/%s", startTime, endTime))
+	if grain != "" {
+		values.Add("interval", grain)
+	}
 	values.Add("api-version", apiVersion)
 	if len(dimensions) > 0 {
 		// "<dimension> eq '*'" returns one time series per dimension value.
@@ -632,7 +647,7 @@ func resourceURLFrom(resource string, metricNamespace string, metricNames string
 	}
 
 	url := url.URL{
-		Path:     path,
+		Path:     metricsPath(resource),
 		RawQuery: values.Encode(),
 	}
 	return url.String()

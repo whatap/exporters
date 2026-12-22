@@ -18,6 +18,7 @@ import (
 	"github.com/RobustPerception/azure_metrics_exporter/config"
 	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
+	yaml "gopkg.in/yaml.v2"
 )
 
 const eventHubID = "/subscriptions/sub/resourceGroups/rg/providers/Microsoft.EventHub/namespaces/demo"
@@ -117,8 +118,9 @@ func seriesByLabels(t *testing.T, families []*dto.MetricFamily, name string) map
 
 func setupDiagnosticCollector(t *testing.T, handler http.Handler) *prometheus.Registry {
 	t.Helper()
-	oldConfig, oldClient, oldBatchSize := sc.C, ac, batchSize
-	t.Cleanup(func() { sc.C, ac, batchSize = oldConfig, oldClient, oldBatchSize })
+	oldConfig, oldClient, oldBatchSize, oldStatus := sc.C, ac, batchSize, lastStatus
+	t.Cleanup(func() { sc.C, ac, batchSize, lastStatus = oldConfig, oldClient, oldBatchSize, oldStatus })
+	lastStatus = &statusHolder{}
 	srv := httptest.NewServer(handler)
 	t.Cleanup(srv.Close)
 	sc.C = &config.Config{
@@ -139,6 +141,14 @@ func setupDiagnosticCollector(t *testing.T, handler http.Handler) *prometheus.Re
 	reg := prometheus.NewRegistry()
 	reg.MustRegister(&Collector{})
 	return reg
+}
+
+func mustRegexp(t *testing.T, expr string) (re config.Regexp) {
+	t.Helper()
+	if err := yaml.Unmarshal([]byte(expr), &re); err != nil {
+		t.Fatal(err)
+	}
+	return re
 }
 
 func captureDiagnosticLogs(t *testing.T) *bytes.Buffer {
@@ -162,7 +172,7 @@ func TestCollectMetricErrorDiagnostics(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			for _, want := range []string{"400", "BadRequest", "unsupported metric", sc.C.Targets[0].Resource, "MissingOne,MissingTwo", "Average"} {
+			for _, want := range []string{"400", "BadRequest", "unsupported metric", sc.C.Targets[0].Resource, "metrics=MissingOne ", "metrics=MissingTwo ", "Average"} {
 				if !strings.Contains(logs.String(), want) {
 					t.Errorf("missing %q in logs: %s", want, logs.String())
 				}
@@ -286,7 +296,7 @@ func TestCollectDiagnosticBodyPrefix(t *testing.T) {
 			if mode == "fallback" {
 				text, _, _ = strings.Cut(text, " URL=")
 			} else {
-				text = strings.TrimSuffix(text, "\n")
+				text, _, _ = strings.Cut(text, "\n")
 			}
 			if text != body[:1000] {
 				t.Fatalf("body prefix not preserved: bytes=%d", len(text))
@@ -300,7 +310,7 @@ func TestMetricDiagnosticURLRedaction(t *testing.T) {
 	logs := captureDiagnosticLogs(t)
 	rawURL := "https://user:synthetic-pass@example.invalid/path?metricnames=One%2CTwo&sig=synthetic-signature"
 	rm := resourceMeta{resourceID: "/synthetic/resource", resourceURL: rawURL, metrics: "One,Two", aggregations: []string{"Total", "Count"}}
-	(&Collector{}).extractMetrics(nil, rm, 400, json.RawMessage(`{"code":"BadRequest","message":"bad metric"}`), nil, nil)
+	(&Collector{}).extractMetrics(nil, rm, 400, json.RawMessage(`{"code":"BadRequest","message":"bad metric"}`), published{})
 	text := logs.String()
 	prefix, suffix, ok := strings.Cut(strings.TrimSuffix(text, "\n"), " URL=")
 	if !ok || !strings.Contains(prefix, "metrics=One,Two aggregations=Total,Count code=BadRequest message=bad metric") || !strings.HasPrefix(suffix, "https://") {
@@ -363,8 +373,10 @@ func TestDiagnosticRedactionAndBodyLimit(t *testing.T) {
 					t.Errorf("unsafe diagnostic contains %q", forbidden)
 				}
 			}
-			if strings.Count(strings.TrimSpace(text), "\n") != 0 {
-				t.Errorf("diagnostic spans lines: %q", text)
+			for _, line := range strings.Split(strings.TrimSpace(text), "\n") {
+				if _, err := time.Parse("2006/01/02 15:04:05", line[:min(19, len(line))]); err != nil {
+					t.Errorf("diagnostic spans lines: %q", line)
+				}
 			}
 		})
 	}

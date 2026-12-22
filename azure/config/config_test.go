@@ -107,3 +107,51 @@ resource_tags:
 		})
 	}
 }
+
+func TestCollectionStatusValues(t *testing.T) {
+	for value, ok := range map[string]bool{"none": true, "summary": true, "detail": true, "all": false} {
+		_, err := parseAndValidate(t, "collection_status: "+value+targetHead+"      - name: m\n")
+		if (err == nil) != ok {
+			t.Errorf("collection_status %s: err = %v", value, err)
+		}
+	}
+}
+
+func TestRedactedShowsSettingsWithoutCredentials(t *testing.T) {
+	doc := `
+credentials:
+  subscription_id: sub-value
+  client_id: client-value
+  client_secret: secret-value
+resource_groups:
+  - resource_group: rg
+    resource_types: [Microsoft.Cache/redis]
+    resource_name_include_re: ["app-.*"]
+    metrics:
+      - name: usedmemory
+        aggregations: [Average]
+`
+	c, err := parseAndValidate(t, doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := c.Redacted()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"subscription_id: (set)", "client_secret: (set)", "tenant_id: (not set)", "- app-.*\n", "name: usedmemory"} {
+		if !strings.Contains(string(out), want) {
+			t.Errorf("missing %q in:\n%s", want, out)
+		}
+	}
+	if strings.Contains(string(out), "-value") {
+		t.Errorf("credential shown:\n%s", out)
+	}
+	if c.Credentials.ClientSecret != "secret-value" {
+		t.Error("the configuration in use was changed")
+	}
+	again := &Config{}
+	if err := yaml.Unmarshal(out, again); err != nil || !again.ResourceGroups[0].ResourceNameIncludeRe[0].MatchString("app-1") {
+		t.Errorf("shown configuration does not load: %v", err)
+	}
+}

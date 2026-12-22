@@ -49,45 +49,91 @@ type resourceMeta struct {
 	resourceURL     string
 	metricNamespace string
 	metrics         string
+	metricNames     []string
 	aggregations    []string
+	dimensions      []string
+	top             int
+	grain           string
 	resource        AzureResource
 }
 
-func (c *Collector) extractMetrics(ch chan<- prometheus.Metric, rm resourceMeta, httpStatusCode int, content json.RawMessage, publishedResources map[string]bool, publishedSeries map[string]bool) {
+// metricResult is the outcome of one metric of a request. rejected is set when
+// Azure answered 400: asking again right away gives the same answer.
+type metricResult struct {
+	rm       resourceMeta
+	metric   string
+	outcome  metricOutcome
+	rejected bool
+}
+
+func (rm resourceMeta) results(outcome metricOutcome, rejected bool) []metricResult {
+	results := make([]metricResult, 0, len(rm.metricNames))
+	for _, metric := range rm.metricNames {
+		results = append(results, metricResult{rm: rm, metric: metric, outcome: outcome, rejected: rejected})
+	}
+	return results
+}
+
+// published keeps what one collection already exported.
+type published struct {
+	resources map[string]bool
+	series    map[string]bool
+}
+
+// azureErrorDetail reads the error code and message. Azure uses both the
+// top-level and the nested form.
+func azureErrorDetail(content json.RawMessage) (code, message string) {
+	type apiError struct {
+		Code    string `json:"code"`
+		Message string `json:"message"`
+	}
+	var detail struct {
+		apiError
+		Error apiError `json:"error"`
+	}
+	_ = json.Unmarshal(content, &detail)
+	if detail.Code == "" {
+		detail.Code = detail.Error.Code
+	}
+	if detail.Message == "" {
+		detail.Message = detail.Error.Message
+	}
+	if detail.Code == "" && detail.Message == "" {
+		detail.Message = string(content)
+	}
+	return detail.Code, detail.Message
+}
+
+// extractMetrics exports the values of one metrics response and returns the
+// outcome of every requested metric. split is true when Azure rejected a
+// request for several metrics, which have to be asked for one by one to find
+// out which of them is the problem.
+func (c *Collector) extractMetrics(ch chan<- prometheus.Metric, rm resourceMeta, httpStatusCode int, content json.RawMessage, done published) (results []metricResult, split bool) {
 	if httpStatusCode != http.StatusOK {
-		type apiError struct {
-			Code    string `json:"code"`
-			Message string `json:"message"`
+		if httpStatusCode == http.StatusBadRequest && len(rm.metricNames) > 1 {
+			return nil, true
 		}
-		var detail struct {
-			apiError
-			Error apiError `json:"error"`
+		code, message := azureErrorDetail(content)
+		log.Printf("Received %d status for resource %s metrics=%s aggregations=%s code=%s message=%s URL=%s", httpStatusCode, diagnosticText(rm.resourceID), diagnosticText(rm.metrics), diagnosticText(strings.Join(rm.aggregations, ",")), diagnosticText(code), diagnosticText(message), diagnosticText(rm.resourceURL))
+		if code == "" {
+			code = fmt.Sprintf("http_%d", httpStatusCode)
 		}
-		_ = json.Unmarshal(content, &detail)
-		if detail.Code == "" {
-			detail.Code = detail.Error.Code
-		}
-		if detail.Message == "" {
-			detail.Message = detail.Error.Message
-		}
-		if detail.Code == "" && detail.Message == "" {
-			detail.Message = string(content)
-		}
-		log.Printf("Received %d status for resource %s metrics=%s aggregations=%s code=%s message=%s URL=%s", httpStatusCode, diagnosticText(rm.resourceID), diagnosticText(rm.metrics), diagnosticText(strings.Join(rm.aggregations, ",")), diagnosticText(detail.Code), diagnosticText(detail.Message), diagnosticText(rm.resourceURL))
-		return
+		outcome := metricOutcome{status: statusError, reason: diagnosticText(code), message: diagnosticText(message)}
+		return rm.results(outcome, httpStatusCode == http.StatusBadRequest), false
 	}
 	var metricValueData AzureMetricValueResponse
 	if err := json.Unmarshal(content, &metricValueData); err != nil {
 		ch <- prometheus.NewInvalidMetric(azureErrorDesc, err)
-		return
+		return rm.results(metricOutcome{status: statusError, reason: reasonBatchFailed, message: diagnosticText(err.Error())}, false), false
 	}
 
 	if len(metricValueData.Value) == 0 {
 		log.Printf("Metric %v not found at target %v\n", rm.metrics, rm.resourceURL)
-		return
+		return rm.results(metricOutcome{status: statusNoData, reason: reasonNoValue}, false), false
 	}
 
 	exported := false
+	withValue := map[string]bool{}
 	for _, value := range metricValueData.Value {
 		// Ensure Azure metric names conform to Prometheus metric name conventions
 		metricName := strings.Replace(value.Name.Value, " ", "_", -1)
@@ -106,10 +152,13 @@ func (c *Collector) extractMetrics(ch chan<- prometheus.Metric, rm resourceMeta,
 			continue
 		}
 		for _, series := range value.Timeseries {
-			if len(series.Data) == 0 {
+			point, hasValue := latestPoint(series.Data, rm.aggregations, rm.grain != "")
+			if point == nil {
 				continue
 			}
-			metricValue := series.Data[len(series.Data)-1]
+			if hasValue {
+				withValue[strings.ToLower(value.Name.Value)] = true
+			}
 			labels := CreateResourceLabels(rm.resourceURL)
 			for _, dimension := range series.Metadatavalues {
 				if dimension.Name.Value != "" {
@@ -117,56 +166,60 @@ func (c *Collector) extractMetrics(ch chan<- prometheus.Metric, rm resourceMeta,
 				}
 			}
 
-			emit := func(suffix string, v float64) {
-				name := metricName + suffix
+			for _, aggregation := range aggregationSuffixes {
+				if !hasAggregation(rm.aggregations, aggregation.name) {
+					continue
+				}
+				v := point.value(aggregation.name)
+				if v == nil {
+					if rm.grain != "" {
+						continue
+					}
+					// One-minute metrics have always been exported as 0 when
+					// Azure returns a time stamp without a value. Dashboards
+					// and alerts rely on it, the status tells them apart.
+					v = new(float64)
+				}
+				name := metricName + aggregation.suffix
 				// A repeated series would make the whole scrape fail.
 				key := seriesKey(name, labels)
-				if publishedSeries[key] {
+				if done.series[key] {
 					log.Printf("Skipping repeated series %s %v at target %v\n", name, labels, rm.resourceURL)
-					return
+					continue
 				}
-				publishedSeries[key] = true
-				ch <- prometheus.MustNewConstMetric(prometheus.NewDesc(name, name, nil, labels), prometheus.GaugeValue, v)
+				done.series[key] = true
+				ch <- prometheus.MustNewConstMetric(prometheus.NewDesc(name, name, nil, labels), prometheus.GaugeValue, *v)
 				exported = true
-			}
-
-			if hasAggregation(rm.aggregations, "Total") {
-				emit("_total", metricValue.Total)
-			}
-			if hasAggregation(rm.aggregations, "Average") {
-				emit("_average", metricValue.Average)
-			}
-			if hasAggregation(rm.aggregations, "Minimum") {
-				emit("_min", metricValue.Minimum)
-			}
-			if hasAggregation(rm.aggregations, "Maximum") {
-				emit("_max", metricValue.Maximum)
-			}
-			if hasAggregation(rm.aggregations, "Count") {
-				emit("_count", metricValue.Count)
 			}
 		}
 	}
 
-	if !exported {
-		return
+	for _, metric := range rm.metricNames {
+		outcome := metricOutcome{status: statusNoData, reason: reasonNoValue}
+		if withValue[strings.ToLower(metric)] {
+			outcome = metricOutcome{status: statusOK}
+		}
+		results = append(results, metricResult{rm: rm, metric: metric, outcome: outcome})
 	}
-	if _, ok := publishedResources[rm.resource.ID]; !ok {
+
+	if !exported {
+		return results, false
+	}
+	if _, ok := done.resources[rm.resource.ID]; !ok {
 		infoLabels := CreateAllResourceLabelsFrom(rm)
 		ch <- prometheus.MustNewConstMetric(
 			prometheus.NewDesc("azure_resource_info", "Azure information available for resource", nil, infoLabels),
 			prometheus.GaugeValue,
 			1,
 		)
-		publishedResources[rm.resource.ID] = true
+		done.resources[rm.resource.ID] = true
 	}
+	return results, false
 }
 
-func (c *Collector) batchCollectMetrics(ch chan<- prometheus.Metric, resources []resourceMeta) {
-	var publishedResources = map[string]bool{}
-	var publishedSeries = map[string]bool{}
-
-	// collect metrics in batches
+// collectBatches sends the metric requests in batches. It returns the outcome
+// of every metric and the requests for several metrics that Azure rejected.
+func (c *Collector) collectBatches(ch chan<- prometheus.Metric, resources []resourceMeta, done published) (results []metricResult, rejected []resourceMeta, err error) {
 	for i := 0; i < len(resources); i += batchSize {
 		j := i + batchSize
 
@@ -182,24 +235,124 @@ func (c *Collector) batchCollectMetrics(ch chan<- prometheus.Metric, resources [
 
 		batchBody, err := ac.getBatchResponseBody(urls)
 		if err != nil {
-			ch <- prometheus.NewInvalidMetric(azureErrorDesc, err)
-			return
+			return results, rejected, err
 		}
 
 		if batchBody == nil {
+			for _, r := range resources[i:j] {
+				results = append(results, r.results(metricOutcome{status: statusError, reason: reasonBatchFailed}, false)...)
+			}
 			continue
 		}
 		var batchData AzureBatchMetricResponse
 		err = json.Unmarshal(batchBody, &batchData)
 		if err != nil {
-			ch <- prometheus.NewInvalidMetric(azureErrorDesc, err)
-			return
+			return results, rejected, err
 		}
 
 		for k, resp := range batchData.Responses {
-			c.extractMetrics(ch, resources[i+k], resp.HttpStatusCode, resp.Content, publishedResources, publishedSeries)
+			more, split := c.extractMetrics(ch, resources[i+k], resp.HttpStatusCode, resp.Content, done)
+			results = append(results, more...)
+			if split {
+				rejected = append(rejected, resources[i+k])
+			}
 		}
 	}
+	return results, rejected, nil
+}
+
+func (c *Collector) batchCollectMetrics(ch chan<- prometheus.Metric, resources []resourceMeta, report *collectionReport) {
+	done := published{resources: map[string]bool{}, series: map[string]bool{}}
+
+	results, rejected, err := c.collectBatches(ch, resources, done)
+	if err != nil {
+		report.fail(err)
+		ch <- prometheus.NewInvalidMetric(azureErrorDesc, err)
+		return
+	}
+
+	// Azure rejects a whole request when it does not accept one of its metrics.
+	// The metric definitions tell which ones have to be kept apart. A request
+	// that is rejected even then is repeated with one metric at a time.
+	ac.loadDefinitions(ac.support.due(rejected))
+	var retry, single []resourceMeta
+	for _, rm := range rejected {
+		retry = append(retry, ac.splitRequest(rm, report)...)
+	}
+	more, rejected := c.collectExtra(ch, retry, done)
+	results = append(results, more...)
+	for _, rm := range rejected {
+		single = append(single, rm.singles()...)
+	}
+	more, _ = c.collectExtra(ch, single, done)
+	results = append(results, more...)
+
+	for _, r := range c.explain(ch, results, done) {
+		report.record(r.rm, r.metric, r.outcome)
+	}
+}
+
+// collectExtra sends follow-up requests. The values of the first requests are
+// already exported, so a failure here does not fail the collection.
+func (c *Collector) collectExtra(ch chan<- prometheus.Metric, resources []resourceMeta, done published) ([]metricResult, []resourceMeta) {
+	results, rejected, err := c.collectBatches(ch, resources, done)
+	if err == nil {
+		return results, rejected
+	}
+	log.Printf("Failed to repeat rejected requests: %s", diagnosticText(err.Error()))
+	answered := map[string]bool{}
+	for _, r := range results {
+		answered[r.rm.resourceURL] = true
+	}
+	for _, rm := range rejected {
+		answered[rm.resourceURL] = true
+	}
+	for _, rm := range resources {
+		if !answered[rm.resourceURL] {
+			results = append(results, rm.results(metricOutcome{status: statusError, reason: reasonBatchFailed, message: diagnosticText(err.Error())}, false)...)
+		}
+	}
+	return results, rejected
+}
+
+// explain finds out why a metric has no value, using the metric definitions of
+// its resource. A metric that only exists with a larger time grain than one
+// minute is collected with that grain.
+func (c *Collector) explain(ch chan<- prometheus.Metric, results []metricResult, done published) []metricResult {
+	var unexplained []resourceMeta
+	for _, r := range results {
+		if r.rejected || r.outcome.status == statusNoData {
+			unexplained = append(unexplained, r.rm)
+		}
+	}
+	ac.loadDefinitions(ac.support.due(unexplained))
+
+	explained := make([]metricResult, 0, len(results))
+	var coarse []resourceMeta
+	for _, r := range results {
+		if !r.rejected && r.outcome.status != statusNoData {
+			explained = append(explained, r)
+			continue
+		}
+		def, defined, known := ac.support.lookup(r.rm, r.metric)
+		switch {
+		case defined && def.grain != "" && r.rm.grain == "":
+			coarse = append(coarse, r.rm.single(r.metric, def.grain))
+			continue
+		case r.rejected && known && !defined:
+			r.outcome.status, r.outcome.reason = statusUnsupported, reasonNotDefined
+		case !r.rejected && defined && !supportsAnyAggregation(def, r.rm.aggregations):
+			r.outcome.reason = reasonAggregationUnsupported
+		}
+		ac.support.remember(r, known)
+		explained = append(explained, r)
+	}
+	more, _ := c.collectExtra(ch, coarse, done)
+	for _, r := range more {
+		ac.support.remember(r, true)
+		explained = append(explained, r)
+	}
+	return explained
 }
 
 func (c *Collector) batchLookupResources(resources []resourceMeta) ([]resourceMeta, error) {
@@ -257,8 +410,16 @@ func (c *Collector) batchLookupResources(resources []resourceMeta) ([]resourceMe
 
 // Collect - collect results from Azure Montior API and create Prometheus metrics.
 func (c *Collector) Collect(ch chan<- prometheus.Metric) {
+	report := newCollectionReport()
+	defer func() {
+		report.finish()
+		report.export(ch, sc.C.CollectionStatus)
+		lastStatus.set(report)
+	}()
+
 	if err := ac.refreshAccessToken(); err != nil {
 		log.Println(err)
+		report.fail(err)
 		ch <- prometheus.NewInvalidMetric(azureErrorDesc, err)
 		return
 	}
@@ -267,79 +428,64 @@ func (c *Collector) Collect(ch chan<- prometheus.Metric) {
 	var incompleteResources []resourceMeta
 
 	for _, target := range sc.C.Targets {
-		for _, group := range groupMetricsByAggregation(target.Metrics, target.Aggregations) {
-			var rm resourceMeta
-			rm.resourceID = target.Resource
-			rm.metricNamespace = target.MetricNamespace
-			rm.metrics = strings.Join(group.metricNames, ",")
-			rm.aggregations = group.aggregations
-			rm.resourceURL = resourceURLFrom(target.Resource, rm.metricNamespace, rm.metrics, rm.aggregations, group.dimensions, group.top)
-			incompleteResources = append(incompleteResources, rm)
-		}
+		base := resourceMeta{resourceID: target.Resource, metricNamespace: target.MetricNamespace}
+		incompleteResources = append(incompleteResources, ac.planRequests(base, target.Metrics, target.Aggregations, report)...)
 	}
 
 	for _, resourceGroup := range sc.C.ResourceGroups {
-		groups := groupMetricsByAggregation(resourceGroup.Metrics, resourceGroup.Aggregations)
-
 		filteredResources, err := ac.filteredListFromResourceGroup(resourceGroup)
 		if err != nil {
 			log.Printf("Failed to get resources for resource group %s and resource types %s: %v",
 				resourceGroup.ResourceGroup, resourceGroup.ResourceTypes, err)
+			report.fail(err)
 			ch <- prometheus.NewInvalidMetric(azureErrorDesc, err)
 			return
 		}
+		if len(filteredResources) == 0 {
+			report.Empty = append(report.Empty, fmt.Sprintf("resource_group=%s resource_types=%s", resourceGroup.ResourceGroup, strings.Join(resourceGroup.ResourceTypes, ",")))
+		}
 
 		for _, f := range filteredResources {
-			for _, group := range groups {
-				var rm resourceMeta
-				rm.resourceID = f.ID
-				rm.metricNamespace = resourceGroup.MetricNamespace
-				rm.metrics = strings.Join(group.metricNames, ",")
-				rm.aggregations = group.aggregations
-				rm.resourceURL = resourceURLFrom(f.ID, rm.metricNamespace, rm.metrics, rm.aggregations, group.dimensions, group.top)
-				rm.resource = f
-				resources = append(resources, rm)
-			}
+			base := resourceMeta{resourceID: f.ID, metricNamespace: resourceGroup.MetricNamespace, resource: f}
+			resources = append(resources, ac.planRequests(base, resourceGroup.Metrics, resourceGroup.Aggregations, report)...)
 		}
 	}
 
 	resourcesCache := make(map[string][]byte)
 	for _, resourceTag := range sc.C.ResourceTags {
-		groups := groupMetricsByAggregation(resourceTag.Metrics, resourceTag.Aggregations)
-
 		filteredResources, err := ac.filteredListByTag(resourceTag, resourcesCache)
 		if err != nil {
 			log.Printf("Failed to get resources for tag name %s, tag value %s: %v",
 				resourceTag.ResourceTagName, resourceTag.ResourceTagValue, err)
+			report.fail(err)
 			ch <- prometheus.NewInvalidMetric(azureErrorDesc, err)
 			return
 		}
+		if len(filteredResources) == 0 {
+			report.Empty = append(report.Empty, fmt.Sprintf("resource_tag=%s:%s resource_types=%s", resourceTag.ResourceTagName, resourceTag.ResourceTagValue, strings.Join(resourceTag.ResourceTypes, ",")))
+		}
 
 		for _, f := range filteredResources {
-			for _, group := range groups {
-				var rm resourceMeta
-				rm.resourceID = f.ID
-				rm.metricNamespace = resourceTag.MetricNamespace
-				rm.metrics = strings.Join(group.metricNames, ",")
-				rm.aggregations = group.aggregations
-				rm.resourceURL = resourceURLFrom(f.ID, rm.metricNamespace, rm.metrics, rm.aggregations, group.dimensions, group.top)
-				incompleteResources = append(incompleteResources, rm)
-			}
+			base := resourceMeta{resourceID: f.ID, metricNamespace: resourceTag.MetricNamespace}
+			incompleteResources = append(incompleteResources, ac.planRequests(base, resourceTag.Metrics, resourceTag.Aggregations, report)...)
 		}
 	}
 
 	completeResources, err := c.batchLookupResources(incompleteResources)
 	if err != nil {
 		log.Printf("Failed to get resource info: %s", err)
+		report.fail(err)
 		ch <- prometheus.NewInvalidMetric(azureErrorDesc, err)
 		return
 	}
 
 	resources = append(resources, completeResources...)
-	c.batchCollectMetrics(ch, resources)
+	c.batchCollectMetrics(ch, resources, report)
 }
 
 func handler(w http.ResponseWriter, r *http.Request) {
+	// Tells the scraping agent which pages describe this exporter.
+	w.Header().Set("X-Whatap-Exporter-Pages", "/config,/status")
 	registry := prometheus.NewRegistry()
 	collector := &Collector{}
 	registry.MustRegister(collector)
@@ -410,11 +556,15 @@ func main() {
             <body>
             <h1>Azure Exporter</h1>
 						<p><a href="/metrics">Metrics</a></p>
+						<p><a href="/status">Collection status</a></p>
+						<p><a href="/config">Configuration</a></p>
             </body>
             </html>`))
 	})
 
 	http.HandleFunc("/metrics", handler)
+	http.HandleFunc("/status", statusHandler)
+	http.HandleFunc("/config", configHandler)
 	log.Printf("azure_metrics_exporter %s (released %s) listening on port %v", version, releaseDate, *listenAddress)
 	if err := http.ListenAndServe(*listenAddress, nil); err != nil {
 		log.Fatalf("Error starting HTTP server: %v", err)

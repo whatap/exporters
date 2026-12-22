@@ -16,13 +16,22 @@ type Config struct {
 	ActiveDirectoryAuthorityURL string          `yaml:"active_directory_authority_url"`
 	ResourceManagerURL          string          `yaml:"resource_manager_url"`
 	Credentials                 Credentials     `yaml:"credentials"`
-	Targets                     []Target        `yaml:"targets"`
-	ResourceGroups              []ResourceGroup `yaml:"resource_groups"`
-	ResourceTags                []ResourceTag   `yaml:"resource_tags"`
+	Targets                     []Target        `yaml:"targets,omitempty"`
+	ResourceGroups              []ResourceGroup `yaml:"resource_groups,omitempty"`
+	ResourceTags                []ResourceTag   `yaml:"resource_tags,omitempty"`
+	CollectionStatus            string          `yaml:"collection_status"`
 
 	// Catches all undefined fields and must be empty after parsing.
 	XXX map[string]interface{} `yaml:",inline"`
 }
+
+// Values of collection_status: which metrics the exporter publishes about its
+// own collection.
+const (
+	CollectionStatusNone    = "none"
+	CollectionStatusSummary = "summary"
+	CollectionStatusDetail  = "detail"
+)
 
 // SafeConfig - mutex protected config for live reloads.
 type SafeConfig struct {
@@ -35,6 +44,7 @@ func (sc *SafeConfig) ReloadConfig(confFile string) (err error) {
 	var c = &Config{
 		ActiveDirectoryAuthorityURL: "https://login.microsoftonline.com/",
 		ResourceManagerURL:          "https://management.azure.com/",
+		CollectionStatus:            CollectionStatusSummary,
 	}
 
 	yamlFile, err := ioutil.ReadFile(confFile)
@@ -62,6 +72,12 @@ func (sc *SafeConfig) ReloadConfig(confFile string) (err error) {
 var validAggregations = []string{"Total", "Average", "Minimum", "Maximum", "Count"}
 
 func (c *Config) Validate() (err error) {
+	switch c.CollectionStatus {
+	case "", CollectionStatusNone, CollectionStatusSummary, CollectionStatusDetail:
+	default:
+		return fmt.Errorf("collection_status %q must be one of %s, %s, %s", c.CollectionStatus, CollectionStatusNone, CollectionStatusSummary, CollectionStatusDetail)
+	}
+
 	for _, t := range c.Targets {
 		if err := c.validateAggregations(t.Aggregations); err != nil {
 			return err
@@ -194,6 +210,26 @@ type Credentials struct {
 	XXX map[string]interface{} `yaml:",inline"`
 }
 
+// Redacted returns the configuration in use as YAML. Every credential field is
+// replaced by a marker that only tells whether it is set. All other fields are
+// known to hold no secrets, because unknown fields are refused when loading.
+func (c *Config) Redacted() ([]byte, error) {
+	mark := func(s string) string {
+		if s == "" {
+			return "(not set)"
+		}
+		return "(set)"
+	}
+	shown := *c
+	shown.Credentials = Credentials{
+		SubscriptionID: mark(c.Credentials.SubscriptionID),
+		ClientID:       mark(c.Credentials.ClientID),
+		ClientSecret:   mark(c.Credentials.ClientSecret),
+		TenantID:       mark(c.Credentials.TenantID),
+	}
+	return yaml.Marshal(&shown)
+}
+
 // applyEnvOverrides overrides credential fields with environment variables if set.
 // Environment variables take precedence over YAML config values.
 //
@@ -219,9 +255,9 @@ func (cred *Credentials) applyEnvOverrides() {
 // Target represents Azure target resource and its associated metric definitions
 type Target struct {
 	Resource        string   `yaml:"resource"`
-	MetricNamespace string   `yaml:"metric_namespace"`
+	MetricNamespace string   `yaml:"metric_namespace,omitempty"`
 	Metrics         []Metric `yaml:"metrics"`
-	Aggregations    []string `yaml:"aggregations"`
+	Aggregations    []string `yaml:"aggregations,omitempty"`
 
 	XXX map[string]interface{} `yaml:",inline"`
 }
@@ -229,12 +265,12 @@ type Target struct {
 // ResourceGroup represents Azure target resource group and its associated metric definitions
 type ResourceGroup struct {
 	ResourceGroup         string   `yaml:"resource_group"`
-	MetricNamespace       string   `yaml:"metric_namespace"`
+	MetricNamespace       string   `yaml:"metric_namespace,omitempty"`
 	ResourceTypes         []string `yaml:"resource_types"`
-	ResourceNameIncludeRe []Regexp `yaml:"resource_name_include_re"`
-	ResourceNameExcludeRe []Regexp `yaml:"resource_name_exclude_re"`
+	ResourceNameIncludeRe []Regexp `yaml:"resource_name_include_re,omitempty"`
+	ResourceNameExcludeRe []Regexp `yaml:"resource_name_exclude_re,omitempty"`
 	Metrics               []Metric `yaml:"metrics"`
-	Aggregations          []string `yaml:"aggregations"`
+	Aggregations          []string `yaml:"aggregations,omitempty"`
 
 	XXX map[string]interface{} `yaml:",inline"`
 }
@@ -243,10 +279,10 @@ type ResourceGroup struct {
 type ResourceTag struct {
 	ResourceTagName  string   `yaml:"resource_tag_name"`
 	ResourceTagValue string   `yaml:"resource_tag_value"`
-	MetricNamespace  string   `yaml:"metric_namespace"`
+	MetricNamespace  string   `yaml:"metric_namespace,omitempty"`
 	ResourceTypes    []string `yaml:"resource_types"`
 	Metrics          []Metric `yaml:"metrics"`
-	Aggregations     []string `yaml:"aggregations"`
+	Aggregations     []string `yaml:"aggregations,omitempty"`
 
 	XXX map[string]interface{} `yaml:",inline"`
 }
@@ -255,9 +291,9 @@ type ResourceTag struct {
 // dimensions to split the metric by (one time series per dimension value).
 type Metric struct {
 	Name         string   `yaml:"name"`
-	Aggregations []string `yaml:"aggregations"`
-	Dimensions   []string `yaml:"dimensions"`
-	Top          int      `yaml:"top"`
+	Aggregations []string `yaml:"aggregations,omitempty"`
+	Dimensions   []string `yaml:"dimensions,omitempty"`
+	Top          int      `yaml:"top,omitempty"`
 
 	XXX map[string]interface{} `yaml:",inline"`
 }
@@ -265,6 +301,15 @@ type Metric struct {
 // Regexp encapsulates a regexp.Regexp and makes it YAML marshalable.
 type Regexp struct {
 	*regexp.Regexp
+}
+
+// MarshalYAML implements the yaml.Marshaler interface. It returns the expression
+// as it was configured, without the anchors added when loading.
+func (re Regexp) MarshalYAML() (interface{}, error) {
+	if re.Regexp == nil {
+		return "", nil
+	}
+	return strings.TrimSuffix(strings.TrimPrefix(re.String(), "^(?:"), ")$"), nil
 }
 
 func checkOverflow(m map[string]interface{}, ctx string) error {

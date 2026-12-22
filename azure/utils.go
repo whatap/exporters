@@ -45,6 +45,64 @@ func GetTimes() (string, string) {
 	return endTime, startTime
 }
 
+// metricTimes returns the time range of a metrics request. A metric with a time
+// grain larger than one minute needs a range that holds some of its intervals.
+func metricTimes(grain string) (string, string) {
+	endTime, startTime := GetTimes()
+	if d, ok := timeGrains[grain]; ok && d > time.Minute {
+		end := time.Now().UTC().Add(-3 * time.Minute)
+		return end.Format(time.RFC3339), end.Add(-coarseGrainLookback * d).Format(time.RFC3339)
+	}
+	return endTime, startTime
+}
+
+// aggregationSuffixes maps an Azure aggregation to the suffix of the metric name.
+var aggregationSuffixes = []struct{ name, suffix string }{
+	{"Total", "_total"},
+	{"Average", "_average"},
+	{"Minimum", "_min"},
+	{"Maximum", "_max"},
+	{"Count", "_count"},
+}
+
+// value returns the value of an aggregation, nil when Azure did not return one.
+func (p metricPoint) value(aggregation string) *float64 {
+	switch aggregation {
+	case "Total":
+		return p.Total
+	case "Average":
+		return p.Average
+	case "Minimum":
+		return p.Minimum
+	case "Maximum":
+		return p.Maximum
+	case "Count":
+		return p.Count
+	}
+	return nil
+}
+
+func (p metricPoint) hasValue(aggregations []string) bool {
+	for _, a := range aggregations {
+		if p.value(a) != nil {
+			return true
+		}
+	}
+	return false
+}
+
+// latestPoint returns the point to export and whether it carries a value. With
+// skipEmpty it is the last point that has one: the newest intervals of a metric
+// with a large time grain are often still empty.
+func latestPoint(points []metricPoint, aggregations []string, skipEmpty bool) (*metricPoint, bool) {
+	for i := len(points) - 1; i >= 0; i-- {
+		if hasValue := points[i].hasValue(aggregations); hasValue || !skipEmpty {
+			return &points[i], hasValue
+		}
+	}
+	return nil, false
+}
+
 // CreateResourceLabels - Returns resource labels for a given resource URL.
 func CreateResourceLabels(resourceURL string) map[string]string {
 	labels := make(map[string]string)
@@ -89,7 +147,7 @@ func CreateAllResourceLabelsFrom(rm resourceMeta) map[string]string {
 	for i := 0; i < val.NumField(); i++ {
 		field := val.Field(i)
 		tag := reflect.TypeOf(rm.resource).Field(i).Tag.Get(formatTag)
-		if field.Kind() == reflect.String {
+		if field.Kind() == reflect.String && tag != "" {
 			labels[tag] = field.String()
 		}
 	}
@@ -126,56 +184,69 @@ func filterAggregations(aggregations []string) []string {
 	return base
 }
 
+// effectiveAggregations returns the aggregations of a metric. Metrics without
+// their own aggregations use the resource-level fallback.
+func effectiveAggregations(m config.Metric, resourceAggregations []string) []string {
+	if len(m.Aggregations) > 0 {
+		return filterAggregations(m.Aggregations)
+	}
+	return filterAggregations(resourceAggregations)
+}
+
 // metricGroup represents metrics that can share one Azure Monitor request:
-// same aggregation set, same dimensions to split by and same top.
+// same aggregation set, same dimensions to split by, same top and time grain.
 type metricGroup struct {
 	metricNames  []string
 	aggregations []string
 	dimensions   []string
 	top          int
+	grain        string
 }
 
 // groupMetricsByAggregation groups metrics by their effective aggregation,
 // dimensions and top. A dimension filter applies to every metric in a request,
 // so metrics split by different dimensions (or not split) never share one.
-// Metrics without per-metric aggregations use the resource-level fallback.
 func groupMetricsByAggregation(metrics []config.Metric, resourceAggregations []string) []metricGroup {
+	return groupMetrics(metrics, resourceAggregations, nil, nil)
+}
+
+// groupMetrics also separates metrics by time grain and gives every metric in
+// alone its own request. Both are keyed by metric name.
+func groupMetrics(metrics []config.Metric, resourceAggregations []string, grains map[string]string, alone map[string]bool) []metricGroup {
 	groups := make(map[string]*metricGroup)
+	var order []string
 
 	for _, m := range metrics {
-		var aggr []string
-		if len(m.Aggregations) > 0 {
-			aggr = filterAggregations(m.Aggregations)
-		} else {
-			aggr = filterAggregations(resourceAggregations)
+		aggr := effectiveAggregations(m, resourceAggregations)
+		key := strings.Join(aggr, ",") + "|" + strings.Join(m.Dimensions, ",") + "|" + strconv.Itoa(m.Top) + "|" + grains[m.Name]
+		if alone[m.Name] {
+			key += "|" + m.Name
 		}
-
-		key := strings.Join(aggr, ",") + "|" + strings.Join(m.Dimensions, ",") + "|" + strconv.Itoa(m.Top)
 		if g, ok := groups[key]; ok {
 			g.metricNames = append(g.metricNames, m.Name)
 		} else {
+			order = append(order, key)
 			groups[key] = &metricGroup{
 				metricNames:  []string{m.Name},
 				aggregations: aggr,
 				dimensions:   m.Dimensions,
 				top:          m.Top,
+				grain:        grains[m.Name],
 			}
 		}
 	}
 
 	result := make([]metricGroup, 0, len(groups))
-	for _, g := range groups {
-		for i := 0; i < len(g.metricNames); i += batchSize {
+	for _, key := range order {
+		g := *groups[key]
+		names := g.metricNames
+		for i := 0; i < len(names); i += batchSize {
 			j := i + batchSize
-			if j > len(g.metricNames) {
-				j = len(g.metricNames)
+			if j > len(names) {
+				j = len(names)
 			}
-			result = append(result, metricGroup{
-				metricNames:  g.metricNames[i:j],
-				aggregations: g.aggregations,
-				dimensions:   g.dimensions,
-				top:          g.top,
-			})
+			g.metricNames = names[i:j]
+			result = append(result, g)
 		}
 	}
 	return result
