@@ -7,6 +7,7 @@ import (
 	"log"
 	"net/http"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -50,8 +51,8 @@ var (
 )
 
 // A metric that was collected before is only left out after Azure refused it
-// more often than this in a row.
-const patience = 60
+// for this long without a break.
+const patience = time.Hour
 
 // Time grains of Azure Monitor. A request without an interval uses PT1M.
 var timeGrains = map[string]time.Duration{
@@ -84,6 +85,7 @@ type metricOutcome struct {
 type verdict struct {
 	works    bool          // Azure accepted it before
 	refusals int           // in a row
+	since    time.Time     // first of these refusals
 	outcome  metricOutcome // of the last refusal
 	until    time.Time     // the metric is left out until then
 }
@@ -94,6 +96,7 @@ type resourceSupport struct {
 	definitions map[string]metricDefinition // by lower-case metric name, nil while unknown
 	expires     time.Time                   // when to read the definitions again
 	verdicts    map[string]verdict
+	turn        int // number of the last turn it had to be asked metric by metric
 }
 
 // undefined tells whether the metric is missing from the known definitions.
@@ -108,6 +111,7 @@ type metricSupport struct {
 	mu        sync.Mutex
 	now       func() time.Time
 	resources map[string]*resourceSupport
+	turns     int
 }
 
 func newMetricSupport() *metricSupport {
@@ -155,21 +159,12 @@ func (s *metricSupport) lookup(rm resourceMeta, metric string) (def metricDefini
 	return def, defined, true
 }
 
-// due returns the resources whose definitions were never read or are old, each
-// of them once.
-func (s *metricSupport) due(resources []resourceMeta) []resourceMeta {
+// due tells whether the definitions of a resource were never read or are old.
+func (s *metricSupport) due(rm resourceMeta) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	var due []resourceMeta
-	seen := map[string]bool{}
-	for _, rm := range resources {
-		key := supportKey(rm)
-		if e := s.resources[key]; !seen[key] && (e == nil || !s.now().Before(e.expires)) {
-			due = append(due, rm)
-		}
-		seen[key] = true
-	}
-	return due
+	e := s.resources[supportKey(rm)]
+	return e == nil || !s.now().Before(e.expires)
 }
 
 // storeDefinitions keeps the definitions of a resource. nil means that they
@@ -197,9 +192,12 @@ func (s *metricSupport) answered(r metricResult) {
 		return
 	}
 	v := e.verdicts[key]
+	if v.refusals == 0 {
+		v.since = s.now()
+	}
 	v.refusals++
 	v.outcome, v.until = r.outcome, s.now()
-	if !v.works || v.refusals > patience {
+	if !v.works || s.now().Sub(v.since) >= patience {
 		steps := pauses
 		if e.undefined(r.metric) {
 			steps = pausesUndefined
@@ -210,8 +208,9 @@ func (s *metricSupport) answered(r metricResult) {
 }
 
 // plan tells how to ask for a metric. One that is left out for now is returned
-// with its last outcome.
-func (s *metricSupport) plan(rm resourceMeta, metric string) (p plannedMetric, leftOut *metricOutcome) {
+// with its last outcome. When Azure just refused a request with the metric in it,
+// a metric without a definition is kept apart even if it worked before.
+func (s *metricSupport) plan(rm resourceMeta, metric string, justRefused bool) (p plannedMetric, leftOut *metricOutcome) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	e := s.resources[supportKey(rm)]
@@ -224,8 +223,29 @@ func (s *metricSupport) plan(rm resourceMeta, metric string) (p plannedMetric, l
 		return p, &v.outcome
 	}
 	p.grain = e.definitions[strings.ToLower(metric)].grain
-	p.suspect = v.refusals > 0 || !v.works && e.undefined(metric)
+	p.suspect = v.refusals > 0 || (justRefused || !v.works) && e.undefined(metric)
 	return p, nil
+}
+
+// sortByTurn puts refused requests in the order in which they are followed up.
+// Azure never accepts some groups as a whole. They have to be asked metric by
+// metric every time and must not keep the others waiting, so the resource whose
+// turn was longest ago comes first. Suspects come last, the others are more
+// likely to hold metrics that work.
+func (s *metricSupport) sortByTurn(refused []refusedRequest) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	sort.SliceStable(refused, func(i, j int) bool {
+		a, b := s.entry(refused[i].rm).turn, s.entry(refused[j].rm).turn
+		return a < b || a == b && !refused[i].rm.suspect && refused[j].rm.suspect
+	})
+}
+
+func (s *metricSupport) tookTurn(rm resourceMeta) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.turns++
+	s.entry(rm).turn = s.turns
 }
 
 // forget drops resources that are no longer collected.
@@ -241,19 +261,27 @@ func (s *metricSupport) forget() {
 
 // planRequests turns the metrics configured for one resource into requests.
 // Metrics Azure refused recently are reported instead of requested.
-func (ac *AzureClient) planRequests(base resourceMeta, metrics []config.Metric, resourceAggregations []string, report *collectionReport) []resourceMeta {
+//
+// Metrics only share a request when they would without anything left out or kept
+// apart. If they moved up instead, a metric Azure always accepted could end up in
+// a request it refuses.
+func (ac *AzureClient) planRequests(base resourceMeta, metrics []config.Metric, resourceAggregations []string, justRefused bool, report *collectionReport) []resourceMeta {
 	var planned []plannedMetric
+	position := map[string]int{}
 	for _, m := range metrics {
 		probe := base
 		probe.aggregations = effectiveAggregations(m, resourceAggregations)
 		probe.dimensions = m.Dimensions
 		probe.top = m.Top
-		p, leftOut := ac.support.plan(probe, m.Name)
+		form := verdictKey(probe, "")
+		chunk := position[form] / batchSize
+		position[form]++
+		p, leftOut := ac.support.plan(probe, m.Name, justRefused)
 		if leftOut != nil {
 			report.record(probe, m.Name, *leftOut)
 			continue
 		}
-		p.Metric = m
+		p.Metric, p.chunk = m, chunk
 		planned = append(planned, p)
 	}
 
@@ -288,7 +316,9 @@ func (rm resourceMeta) single(metric, grain string) resourceMeta {
 	})
 }
 
-func (rm resourceMeta) singles() []resourceMeta {
+// singles repeats a refused request with one metric at a time.
+func (ac *AzureClient) singles(rm resourceMeta) []resourceMeta {
+	ac.support.tookTurn(rm)
 	requests := make([]resourceMeta, 0, len(rm.metricNames))
 	for _, metric := range rm.metricNames {
 		requests = append(requests, rm.single(metric, rm.grain))
@@ -303,17 +333,26 @@ func (ac *AzureClient) splitRequest(rm resourceMeta, report *collectionReport) [
 	for _, name := range rm.metricNames {
 		metrics = append(metrics, config.Metric{Name: name, Aggregations: rm.aggregations, Dimensions: rm.dimensions, Top: rm.top})
 	}
-	requests := ac.planRequests(rm, metrics, nil, report)
+	requests := ac.planRequests(rm, metrics, nil, true, report)
 	if len(requests) == 1 && requests[0].metrics == rm.metrics && requests[0].grain == rm.grain {
-		return rm.singles()
+		return ac.singles(rm)
 	}
 	return requests
 }
 
-// loadDefinitions reads the metric definitions of the resources in batches.
-// A failed lookup is not an error of the collection: the metrics concerned keep
-// the status Azure gave them and the lookup is repeated later.
-func (ac *AzureClient) loadDefinitions(resources []resourceMeta) {
+// loadDefinitions reads the metric definitions of the resources in batches, as
+// far as they are due and up to the limit. A failed lookup is not an error of
+// the collection: the metrics concerned keep the status Azure gave them and the
+// lookup is repeated later.
+func (ac *AzureClient) loadDefinitions(wanted []resourceMeta) {
+	var resources []resourceMeta
+	seen := map[string]bool{}
+	for _, rm := range wanted {
+		if key := supportKey(rm); !seen[key] && len(resources) < followUpLimit && ac.support.due(rm) {
+			seen[key] = true
+			resources = append(resources, rm)
+		}
+	}
 	for i := 0; i < len(resources); i += batchSize {
 		j := i + batchSize
 		if j > len(resources) {

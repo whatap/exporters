@@ -270,7 +270,7 @@ func TestMomentaryRefusalHidesNothing(t *testing.T) {
 	}
 	run := startAzure(t, azure, config.Config{Targets: []config.Target{{Resource: pgServer, Metrics: metricList("Average", "cpu", "mem", "io")}}})
 	// Refused by the first collection, then for longer and longer.
-	for i, refusals := range []int{1, 1, 5, patience} {
+	for i, refusals := range []int{1, 1, 5, int(patience / time.Minute)} {
 		for ; refusals > 0; refusals-- {
 			refuse = true
 			expect(t, "refused", value(run.scrape(), "cpu_count_average"), "missing")
@@ -287,22 +287,24 @@ func TestMomentaryRefusalHidesNothing(t *testing.T) {
 }
 
 // A metric that worked and is gone for good does not cost a request for ever.
+// How often it is asked for until then makes no difference.
 func TestMetricThatStoppedWorkingIsLeftOutLater(t *testing.T) {
-	azure := &azureRules{metrics: map[string]map[string]azureMetric{pgServer: {"cpu": {}, "old": {}}}}
-	run := startAzure(t, azure, config.Config{Targets: []config.Target{{Resource: pgServer, Metrics: metricList("Average", "cpu", "old")}}})
-	run.scrape()
-	delete(azure.metrics[pgServer], "old")
-	azure.names()
-	run.scrape()
-	expect(t, "found", azure.names(), []string{"cpu", "cpu,old", "old"})
-	for i := 1; i < patience; i++ {
+	for _, interval := range []time.Duration{15 * time.Second, time.Minute, 5 * time.Minute} {
+		azure := &azureRules{metrics: map[string]map[string]azureMetric{pgServer: {"cpu": {}, "old": {}}}}
+		run := startAzure(t, azure, config.Config{Targets: []config.Target{{Resource: pgServer, Metrics: metricList("Average", "cpu", "old")}}})
 		run.scrape()
-		expect(t, "kept apart", azure.names(), []string{"cpu", "old"})
+		delete(azure.metrics[pgServer], "old")
+		azure.names()
+		run.scrape()
+		expect(t, "found", azure.names(), []string{"cpu", "cpu,old", "old"})
+		for passed := interval; passed <= patience; passed += interval {
+			run.clock = run.clock.Add(interval)
+			run.scrape()
+			expect(t, fmt.Sprintf("kept apart after %s", passed), azure.names(), []string{"cpu", "old"})
+		}
+		run.scrape()
+		expect(t, "left out", azure.names(), []string{"cpu"})
 	}
-	run.scrape()
-	expect(t, "last try", azure.names(), []string{"cpu", "old"})
-	run.scrape()
-	expect(t, "left out", azure.names(), []string{"cpu"})
 }
 
 // A provider may refuse everything for a while. That must not multiply the
@@ -349,9 +351,7 @@ func TestLargeRefusalStaysBounded(t *testing.T) {
 
 // Metrics that are known to be refused must not keep others waiting.
 func TestNewRefusalIsCheckedBeforeKnownOnes(t *testing.T) {
-	oldLimit := followUpLimit
-	t.Cleanup(func() { followUpLimit = oldLimit })
-	followUpLimit = 1
+	limitFollowUps(t, 1)
 	other := pgServer + "2"
 	azure := &azureRules{metrics: map[string]map[string]azureMetric{pgServer: {"x": {}, "y": {}}, other: {"healthy": {}, "z": {}}}}
 	run := startAzure(t, azure, config.Config{Targets: []config.Target{
@@ -367,6 +367,181 @@ func TestNewRefusalIsCheckedBeforeKnownOnes(t *testing.T) {
 	expect(t, "waits", statusOf("x"), "error BadRequest")
 }
 
+// limitFollowUps lowers the limit, so that few resources reach it.
+func limitFollowUps(t *testing.T, limit int) {
+	old := followUpLimit
+	t.Cleanup(func() { followUpLimit = old })
+	followUpLimit = limit
+}
+
+// servers returns a target for each of n servers that have all the metrics.
+func (a *azureRules) servers(n int, names ...string) (targets []config.Target) {
+	a.metrics = map[string]map[string]azureMetric{}
+	for i := 0; i < n; i++ {
+		id := fmt.Sprintf("%s%d", pgServer, i)
+		a.metrics[id] = map[string]azureMetric{}
+		for _, name := range names {
+			a.metrics[id][name] = azureMetric{}
+		}
+		targets = append(targets, config.Target{Resource: id, Metrics: metricList("Average", names...)})
+	}
+	return targets
+}
+
+func collected(families []*dto.MetricFamily, metric string) int {
+	v := value(families, metric+"_count_average")
+	if v == "missing" {
+		return 0
+	}
+	return len(strings.Fields(v))
+}
+
+// Azure takes 20 metrics in a request. The 21st is in a request of its own and
+// must stay out of the first one when others are taken out of that: it would
+// have to wait together with metrics that are refused.
+func TestMetricsDoNotMoveIntoARefusedRequest(t *testing.T) {
+	limitFollowUps(t, 40)
+	var names []string
+	for i := 0; i < 25; i++ {
+		names = append(names, fmt.Sprintf("m%02d", i))
+	}
+	azure := &azureRules{}
+	targets := azure.servers(10, names...)
+	for i := range targets { // other aggregations are counted on their own
+		azure.metrics[targets[i].Resource]["other"] = azureMetric{}
+		targets[i].Metrics = append(metricList("Total", "other"), targets[i].Metrics...)
+	}
+	for _, metrics := range azure.metrics {
+		delete(metrics, "m00")
+	}
+	azure.respond = func(u *url.URL) (int, string) {
+		if strings.Contains(u.Query().Get("metricnames"), "m01") {
+			return 400, `{"code":"BadRequest","message":"m01 is defined but refused"}`
+		}
+		return 0, ""
+	}
+	run := startAzure(t, azure, config.Config{Targets: targets})
+	for scrape := 0; scrape < 8; scrape++ {
+		families := run.scrape()
+		expect(t, fmt.Sprintf("m20 in collection %d", scrape), collected(families, "m20"), 10)
+		if scrape == 7 {
+			expect(t, "m19 after a few collections", collected(families, "m19"), 10)
+		}
+		run.clock = run.clock.Add(time.Minute)
+	}
+	azure.names()
+	run.scrape()
+	requests := strings.Join(azure.names(), " ")
+	expect(t, "the first request without the refused metrics", strings.Count(requests, strings.Join(names[2:20], ",")), 10)
+	expect(t, "the second request as configured", strings.Count(requests, strings.Join(names[20:], ",")), 10)
+}
+
+// What the definitions list is more likely to work than what they do not.
+func TestDefinedMetricsAreCheckedFirst(t *testing.T) {
+	limitFollowUps(t, 3)
+	azure := &azureRules{metrics: map[string]map[string]azureMetric{pgServer + "1": {"cpu": {}}, pgServer + "2": {"healthy": {}, "x": {}, "y": {}}}}
+	azure.respond = func(u *url.URL) (int, string) {
+		if strings.Contains(u.Query().Get("metricnames"), "x") {
+			return 400, `{"code":"BadRequest","message":"x is defined but refused"}`
+		}
+		return 0, ""
+	}
+	run := startAzure(t, azure, config.Config{Targets: []config.Target{
+		{Resource: pgServer + "1", Metrics: metricList("Average", "cpu", "gone1", "gone2", "gone3")},
+		{Resource: pgServer + "2", Metrics: metricList("Average", "healthy", "x", "y", "gone4")},
+	}})
+	expect(t, "first collection", value(run.scrape(), "healthy_count_average"), "7")
+	expect(t, "waits", statusOf("gone1"), "error BadRequest")
+	run.scrape()
+	expect(t, "second collection", statusOf("gone1"), "unsupported not_in_metric_definitions")
+}
+
+// Azure may never accept some metrics together. They are asked one by one every
+// time, which must not keep the other resources waiting for ever.
+func TestEveryRefusedRequestGetsItsTurn(t *testing.T) {
+	limitFollowUps(t, 2)
+	azure := &azureRules{}
+	targets := azure.servers(5, "a", "b")
+	azure.respond = func(u *url.URL) (int, string) {
+		if strings.Contains(u.Query().Get("metricnames"), ",") {
+			return 400, `{"code":"BadRequest","message":"not together"}`
+		}
+		return 0, ""
+	}
+	run := startAzure(t, azure, config.Config{Targets: targets})
+	seen := map[string]int{}
+	for scrape := 0; scrape < 10; scrape++ {
+		families := run.scrape()
+		expect(t, "one server at a time", collected(families, "a"), 1)
+		for _, f := range families {
+			if f.GetName() == "a_count_average" {
+				for _, l := range f.GetMetric()[0].GetLabel() {
+					if l.GetName() == "resource_name" {
+						seen[l.GetValue()]++
+					}
+				}
+			}
+		}
+	}
+	expect(t, "turns", seen, map[string]int{"db0": 2, "db1": 2, "db2": 2, "db3": 2, "db4": 2})
+}
+
+// When Azure retires a metric, the definitions tell. Finding it does not take a
+// request per metric then, and the other metrics of all servers are back soon.
+func TestRetiredMetricDoesNotCostTheOthers(t *testing.T) {
+	limitFollowUps(t, 40)
+	azure := &azureRules{}
+	run := startAzure(t, azure, config.Config{Targets: azure.servers(20, "a", "b", "c", "d", "e", "f", "g", "h", "i", "retired")})
+	expect(t, "all servers", collected(run.scrape(), "a"), 20)
+	for _, metrics := range azure.metrics {
+		delete(metrics, "retired")
+	}
+	azure.names()
+	expect(t, "in the same collection", collected(run.scrape(), "a"), 20)
+	expect(t, "requests", len(azure.names()), 20+2*20)
+	expect(t, "status", statusOf("retired"), "unsupported not_in_metric_definitions")
+}
+
+// The first collection does not know which metrics only have hourly values.
+func TestFirstCollectionOfHourlyMetricsIsLimited(t *testing.T) {
+	limitFollowUps(t, 30)
+	for _, tc := range []struct {
+		name    string
+		metrics []string
+		refused bool
+	}{{"refused together", []string{"a", "b"}, true}, {"refused alone", []string{"b"}, true}, {"answered without a value", []string{"a", "b"}, false}} {
+		azure := &azureRules{}
+		targets := azure.servers(70, tc.metrics...)
+		for _, metrics := range azure.metrics {
+			for name := range metrics {
+				metrics[name] = azureMetric{grains: []string{"PT1H"}}
+			}
+		}
+		if !tc.refused {
+			azure.respond = func(u *url.URL) (int, string) {
+				if u.Query().Get("interval") == "" {
+					return 200, `{"value":[{"name":{"value":"a"},"unit":"Count","timeseries":[]},{"name":{"value":"b"},"unit":"Count","timeseries":[]}]}`
+				}
+				return 0, ""
+			}
+		}
+		run := startAzure(t, azure, config.Config{Targets: targets})
+		most, more := 0, 0
+		for collected(run.scrape(), "b") < 70 && more < 10 {
+			most = max(most, len(azure.names())+len(azure.definitionURLs))
+			azure.definitionURLs = nil
+			more++
+		}
+		// 30 servers at a time, without a pause in between.
+		if more != 2 || most != 70+30+30 {
+			t.Errorf("%s: %d more collections until all are collected, at most %d requests", tc.name, more, most)
+		}
+		azure.names()
+		run.scrape()
+		expect(t, tc.name+": one request per server", len(azure.names()), 70)
+	}
+}
+
 // The definitions can miss a metric that Azure does have.
 func TestMetricMissingFromDefinitionsReturnsToItsGroup(t *testing.T) {
 	azure := &azureRules{metrics: map[string]map[string]azureMetric{pgServer: {"a": {}, "b": {}, "c": {}}}}
@@ -379,7 +554,7 @@ func TestMetricMissingFromDefinitionsReturnsToItsGroup(t *testing.T) {
 
 	delete(azure.metrics[pgServer], "c")
 	run.scrape()
-	expect(t, "found again when it is gone", azure.names(), []string{"a", "a,b,c", "b", "c"})
+	expect(t, "found again when it is gone", azure.names(), []string{"a", "a,b,c", "b", "b,c", "c"})
 	run.scrape()
 	expect(t, "and kept apart", azure.names(), []string{"a,b", "c"})
 }

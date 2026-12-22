@@ -35,9 +35,10 @@ var (
 	azureErrorDesc        = prometheus.NewDesc("azure_error", "Error collecting metrics", nil, nil)
 	batchSize             = 20
 
-	// Finding out which metric of a refused request is the problem can take a
-	// request per metric. About this many are sent at a time, the rest waits for
-	// the next collections, so that a large configuration still answers in time.
+	// Finding out why metrics have no value takes extra requests: definitions,
+	// a refused request once more in parts, then metric by metric, and larger
+	// time grains. About this many of each kind are sent, the rest waits for the
+	// next collections, so that a large configuration still answers in time.
 	followUpLimit = 200
 )
 
@@ -310,14 +311,9 @@ func (c *Collector) batchCollectMetrics(ch chan<- prometheus.Metric, resources [
 	// Azure refuses a whole request when it does not accept one of its metrics.
 	// The metric definitions tell which ones have to be kept apart. A request
 	// that is refused even then is repeated with one metric at a time.
-	unclear := make([]resourceMeta, 0, len(refused))
-	for _, r := range refused {
-		unclear = append(unclear, r.rm)
-	}
-	ac.loadDefinitions(ac.support.due(unclear))
 	for _, split := range []func(resourceMeta) []resourceMeta{
 		func(rm resourceMeta) []resourceMeta { return ac.splitRequest(rm, report) },
-		resourceMeta.singles,
+		ac.singles,
 	} {
 		requests, waiting := followUp(refused, split)
 		var more []metricResult
@@ -341,19 +337,19 @@ func (c *Collector) batchCollectMetrics(ch chan<- prometheus.Metric, resources [
 }
 
 // followUp splits refused requests up to the limit and returns the outcomes of
-// those that have to wait. Suspects come last, the others are more likely to
-// hold metrics that work.
+// those that have to wait.
 func followUp(refused []refusedRequest, split func(resourceMeta) []resourceMeta) (requests []resourceMeta, waiting []metricResult) {
-	for _, suspect := range []bool{false, true} {
-		for _, r := range refused {
-			if r.rm.suspect != suspect {
-				continue
-			}
-			if len(requests) < followUpLimit {
-				requests = append(requests, split(r.rm)...)
-			} else {
-				waiting = append(waiting, r.results...)
-			}
+	ac.support.sortByTurn(refused)
+	unclear := make([]resourceMeta, 0, len(refused))
+	for _, r := range refused {
+		unclear = append(unclear, r.rm)
+	}
+	ac.loadDefinitions(unclear)
+	for _, r := range refused {
+		if len(requests) < followUpLimit {
+			requests = append(requests, split(r.rm)...)
+		} else {
+			waiting = append(waiting, r.results...)
 		}
 	}
 	return requests, waiting
@@ -392,7 +388,7 @@ func (c *Collector) explain(ch chan<- prometheus.Metric, results []metricResult,
 			unexplained = append(unexplained, r.rm)
 		}
 	}
-	ac.loadDefinitions(ac.support.due(unexplained))
+	ac.loadDefinitions(unexplained)
 
 	explained := make([]metricResult, 0, len(results))
 	var coarse []resourceMeta
@@ -400,11 +396,13 @@ func (c *Collector) explain(ch chan<- prometheus.Metric, results []metricResult,
 		if r.withoutValue() {
 			def, defined, known := ac.support.lookup(r.rm, r.metric)
 			switch {
-			case defined && def.grain != "" && r.rm.grain == "":
+			case defined && def.grain != "" && r.rm.grain == "" && len(coarse) < followUpLimit:
 				coarse = append(coarse, r.rm.single(r.metric, def.grain))
 				continue
 			case r.refused && known && !defined:
 				r.outcome.status, r.outcome.reason = statusUnsupported, reasonNotDefined
+			case r.refused && !known && ac.support.due(r.rm):
+				r.refused = false // one of the next collections reads the definitions
 			case !r.refused && defined && !supportsAnyAggregation(def, r.rm.aggregations):
 				r.outcome.reason = reasonAggregationUnsupported
 			}
@@ -495,7 +493,7 @@ func (c *Collector) Collect(ch chan<- prometheus.Metric) {
 
 	for _, target := range sc.C.Targets {
 		base := resourceMeta{resourceID: target.Resource, metricNamespace: target.MetricNamespace}
-		incompleteResources = append(incompleteResources, ac.planRequests(base, target.Metrics, target.Aggregations, report)...)
+		incompleteResources = append(incompleteResources, ac.planRequests(base, target.Metrics, target.Aggregations, false, report)...)
 	}
 
 	for _, resourceGroup := range sc.C.ResourceGroups {
@@ -513,7 +511,7 @@ func (c *Collector) Collect(ch chan<- prometheus.Metric) {
 
 		for _, f := range filteredResources {
 			base := resourceMeta{resourceID: f.ID, metricNamespace: resourceGroup.MetricNamespace, resource: f}
-			resources = append(resources, ac.planRequests(base, resourceGroup.Metrics, resourceGroup.Aggregations, report)...)
+			resources = append(resources, ac.planRequests(base, resourceGroup.Metrics, resourceGroup.Aggregations, false, report)...)
 		}
 	}
 
@@ -533,7 +531,7 @@ func (c *Collector) Collect(ch chan<- prometheus.Metric) {
 
 		for _, f := range filteredResources {
 			base := resourceMeta{resourceID: f.ID, metricNamespace: resourceTag.MetricNamespace}
-			incompleteResources = append(incompleteResources, ac.planRequests(base, resourceTag.Metrics, resourceTag.Aggregations, report)...)
+			incompleteResources = append(incompleteResources, ac.planRequests(base, resourceTag.Metrics, resourceTag.Aggregations, false, report)...)
 		}
 	}
 

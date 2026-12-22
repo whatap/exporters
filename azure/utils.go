@@ -211,6 +211,7 @@ type plannedMetric struct {
 	config.Metric
 	grain   string // time grain, empty for one minute
 	suspect bool   // see metricGroup
+	chunk   int    // metrics of different chunks never share a request
 }
 
 // groupMetricsByAggregation groups metrics by their effective aggregation,
@@ -224,14 +225,15 @@ func groupMetricsByAggregation(metrics []config.Metric, resourceAggregations []s
 	return groupMetrics(planned, resourceAggregations)
 }
 
-// groupMetrics also separates metrics by time grain and suspects from others.
+// groupMetrics also separates metrics by time grain and chunk, and suspects from
+// others.
 func groupMetrics(metrics []plannedMetric, resourceAggregations []string) []metricGroup {
 	groups := make(map[string]*metricGroup)
 	var order []string
 
 	for _, m := range metrics {
 		aggr := effectiveAggregations(m.Metric, resourceAggregations)
-		key := strings.Join(aggr, ",") + "|" + strings.Join(m.Dimensions, ",") + "|" + strconv.Itoa(m.Top) + "|" + m.grain + "|" + strconv.FormatBool(m.suspect)
+		key := strings.Join(aggr, ",") + "|" + strings.Join(m.Dimensions, ",") + "|" + strconv.Itoa(m.Top) + "|" + m.grain + "|" + strconv.FormatBool(m.suspect) + "|" + strconv.Itoa(m.chunk)
 		if g, ok := groups[key]; ok {
 			g.metricNames = append(g.metricNames, m.Name)
 		} else {
