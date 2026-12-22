@@ -1,6 +1,10 @@
 package main
 
-import "strings"
+import (
+	"encoding/json"
+	"slices"
+	"strings"
+)
 
 const storageAccountType = "Microsoft.Storage/storageAccounts"
 
@@ -26,6 +30,22 @@ func containsFold(list []string, s string) bool {
 	return false
 }
 
+// lacksService tells whether a storage account does not offer the service. A
+// premium general-purpose account only stores page blobs.
+func lacksService(account AzureResource, service string) bool {
+	var kind string
+	var sku struct {
+		Tier string `json:"tier"`
+	}
+	_ = json.Unmarshal(account.Kind, &kind)
+	_ = json.Unmarshal(account.Sku, &sku)
+	if containsFold(storageServices[service].notIn, kind) {
+		return true
+	}
+	generalPurpose := containsFold([]string{"StorageV2", "Storage"}, kind)
+	return generalPurpose && strings.EqualFold(sku.Tier, "Premium") && storageServices[service].name != "blobServices"
+}
+
 // listedTypes returns the types to ask Azure for: storage services are found
 // through their storage account.
 func listedTypes(types []string) []string {
@@ -34,7 +54,8 @@ func listedTypes(types []string) []string {
 		if _, ok := storageServices[strings.ToLower(t)]; ok {
 			t = storageAccountType
 		}
-		if !containsFold(listed, t) {
+		// Tagged resources are selected by the exact spelling of their type.
+		if !slices.Contains(listed, t) {
 			listed = append(listed, t)
 		}
 	}
@@ -65,13 +86,12 @@ func expandStorageServices(resources []AzureResource, types []string) []AzureRes
 			expanded = append(expanded, resource)
 		}
 		for _, t := range services {
-			service := storageServices[t]
-			if containsFold(service.notIn, resource.Kind) {
+			if lacksService(resource, t) {
 				continue
 			}
 			child := resource
-			child.ID = resource.ID + "/" + service.name + "/default"
-			child.Type = resource.Type + "/" + service.name
+			child.ID = resource.ID + "/" + storageServices[t].name + "/default"
+			child.Type = resource.Type + "/" + storageServices[t].name
 			expanded = append(expanded, child)
 		}
 	}

@@ -34,6 +34,11 @@ var (
 	invalidMetricChars    = regexp.MustCompile("[^a-zA-Z0-9_:]")
 	azureErrorDesc        = prometheus.NewDesc("azure_error", "Error collecting metrics", nil, nil)
 	batchSize             = 20
+
+	// Finding out which metric of a refused request is the problem can take a
+	// request per metric. About this many are sent at a time, the rest waits for
+	// the next collections, so that a large configuration still answers in time.
+	followUpLimit = 200
 )
 
 // Collector generic collector type
@@ -54,22 +59,28 @@ type resourceMeta struct {
 	dimensions      []string
 	top             int
 	grain           string
+	suspect         bool // see metricGroup
 	resource        AzureResource
 }
 
-// metricResult is the outcome of one metric of a request. rejected is set when
-// Azure answered 400: asking again right away gives the same answer.
+// metricResult is the outcome of one metric of a request. refused is set when
+// Azure answered 400 to a request for this metric alone.
 type metricResult struct {
-	rm       resourceMeta
-	metric   string
-	outcome  metricOutcome
-	rejected bool
+	rm      resourceMeta
+	metric  string
+	outcome metricOutcome
+	refused bool
 }
 
-func (rm resourceMeta) results(outcome metricOutcome, rejected bool) []metricResult {
+// withoutValue is true when Azure answered, but not with a value.
+func (r metricResult) withoutValue() bool {
+	return r.refused || r.outcome.status == statusNoData
+}
+
+func (rm resourceMeta) results(outcome metricOutcome, refused bool) []metricResult {
 	results := make([]metricResult, 0, len(rm.metricNames))
 	for _, metric := range rm.metricNames {
-		results = append(results, metricResult{rm: rm, metric: metric, outcome: outcome, rejected: rejected})
+		results = append(results, metricResult{rm: rm, metric: metric, outcome: outcome, refused: refused})
 	}
 	return results
 }
@@ -78,6 +89,31 @@ func (rm resourceMeta) results(outcome metricOutcome, rejected bool) []metricRes
 type published struct {
 	resources map[string]bool
 	series    map[string]bool
+	zeros     map[string]zeroSeries // by series key
+}
+
+// zeroSeries is a series Azure returned a time stamp but no value for.
+type zeroSeries struct {
+	rm     resourceMeta
+	metric string
+	name   string
+	labels map[string]string
+}
+
+func newPublished() *published {
+	return &published{resources: map[string]bool{}, series: map[string]bool{}, zeros: map[string]zeroSeries{}}
+}
+
+// export publishes a series unless this collection already did: a repeated
+// series would make the whole scrape fail.
+func (p *published) export(ch chan<- prometheus.Metric, name string, labels map[string]string, v float64) bool {
+	key := seriesKey(name, labels)
+	if p.series[key] {
+		return false
+	}
+	p.series[key] = true
+	ch <- prometheus.MustNewConstMetric(prometheus.NewDesc(name, name, nil, labels), prometheus.GaugeValue, v)
+	return true
 }
 
 // azureErrorDetail reads the error code and message. Azure uses both the
@@ -104,27 +140,33 @@ func azureErrorDetail(content json.RawMessage) (code, message string) {
 	return detail.Code, detail.Message
 }
 
+// refusedRequest is a request for several metrics that Azure refused. results
+// is what is known unless the metrics are asked for separately.
+type refusedRequest struct {
+	rm      resourceMeta
+	results []metricResult
+}
+
 // extractMetrics exports the values of one metrics response and returns the
-// outcome of every requested metric. split is true when Azure rejected a
-// request for several metrics, which have to be asked for one by one to find
-// out which of them is the problem.
-func (c *Collector) extractMetrics(ch chan<- prometheus.Metric, rm resourceMeta, httpStatusCode int, content json.RawMessage, done published) (results []metricResult, split bool) {
+// outcome of every requested metric. split is true when Azure refused a request
+// for several metrics, which does not tell which of them is the problem.
+func (c *Collector) extractMetrics(ch chan<- prometheus.Metric, rm resourceMeta, httpStatusCode int, content json.RawMessage, done *published) (results []metricResult, split bool) {
 	if httpStatusCode != http.StatusOK {
-		if httpStatusCode == http.StatusBadRequest && len(rm.metricNames) > 1 {
-			return nil, true
-		}
 		code, message := azureErrorDetail(content)
 		log.Printf("Received %d status for resource %s metrics=%s aggregations=%s code=%s message=%s URL=%s", httpStatusCode, diagnosticText(rm.resourceID), diagnosticText(rm.metrics), diagnosticText(strings.Join(rm.aggregations, ",")), diagnosticText(code), diagnosticText(message), diagnosticText(rm.resourceURL))
 		if code == "" {
 			code = fmt.Sprintf("http_%d", httpStatusCode)
 		}
 		outcome := metricOutcome{status: statusError, reason: diagnosticText(code), message: diagnosticText(message)}
-		return rm.results(outcome, httpStatusCode == http.StatusBadRequest), false
+		refused := httpStatusCode == http.StatusBadRequest
+		split = refused && len(rm.metricNames) > 1
+		return rm.results(outcome, refused && !split), split
 	}
 	var metricValueData AzureMetricValueResponse
 	if err := json.Unmarshal(content, &metricValueData); err != nil {
-		ch <- prometheus.NewInvalidMetric(azureErrorDesc, err)
-		return rm.results(metricOutcome{status: statusError, reason: reasonBatchFailed, message: diagnosticText(err.Error())}, false), false
+		// One unreadable answer does not cost the metrics of the other requests.
+		log.Printf("Unreadable response for resource %s metrics=%s: %s", diagnosticText(rm.resourceID), diagnosticText(rm.metrics), diagnosticText(err.Error()))
+		return rm.results(metricOutcome{status: statusError, reason: reasonUnreadable, message: diagnosticText(err.Error())}, false), false
 	}
 
 	if len(metricValueData.Value) == 0 {
@@ -170,26 +212,19 @@ func (c *Collector) extractMetrics(ch chan<- prometheus.Metric, rm resourceMeta,
 				if !hasAggregation(rm.aggregations, aggregation.name) {
 					continue
 				}
-				v := point.value(aggregation.name)
-				if v == nil {
-					if rm.grain != "" {
-						continue
-					}
-					// One-minute metrics have always been exported as 0 when
-					// Azure returns a time stamp without a value. Dashboards
-					// and alerts rely on it, the status tells them apart.
-					v = new(float64)
-				}
 				name := metricName + aggregation.suffix
-				// A repeated series would make the whole scrape fail.
-				key := seriesKey(name, labels)
-				if done.series[key] {
-					log.Printf("Skipping repeated series %s %v at target %v\n", name, labels, rm.resourceURL)
-					continue
+				if v := point.value(aggregation.name); v != nil {
+					if done.export(ch, name, labels, *v) {
+						exported = true
+					} else {
+						log.Printf("Skipping repeated series %s %v at target %v\n", name, labels, rm.resourceURL)
+					}
+				} else if key := seriesKey(name, labels); rm.grain == "" && !done.series[key] {
+					if _, repeated := done.zeros[key]; !repeated {
+						done.zeros[key] = zeroSeries{rm: rm, metric: value.Name.Value, name: name, labels: labels}
+						exported = true
+					}
 				}
-				done.series[key] = true
-				ch <- prometheus.MustNewConstMetric(prometheus.NewDesc(name, name, nil, labels), prometheus.GaugeValue, *v)
-				exported = true
 			}
 		}
 	}
@@ -218,8 +253,8 @@ func (c *Collector) extractMetrics(ch chan<- prometheus.Metric, rm resourceMeta,
 }
 
 // collectBatches sends the metric requests in batches. It returns the outcome
-// of every metric and the requests for several metrics that Azure rejected.
-func (c *Collector) collectBatches(ch chan<- prometheus.Metric, resources []resourceMeta, done published) (results []metricResult, rejected []resourceMeta, err error) {
+// of every metric and the requests for several metrics that Azure refused.
+func (c *Collector) collectBatches(ch chan<- prometheus.Metric, resources []resourceMeta, done *published) (results []metricResult, refused []refusedRequest, err error) {
 	for i := 0; i < len(resources); i += batchSize {
 		j := i + batchSize
 
@@ -235,7 +270,7 @@ func (c *Collector) collectBatches(ch chan<- prometheus.Metric, resources []reso
 
 		batchBody, err := ac.getBatchResponseBody(urls)
 		if err != nil {
-			return results, rejected, err
+			return results, refused, err
 		}
 
 		if batchBody == nil {
@@ -247,81 +282,113 @@ func (c *Collector) collectBatches(ch chan<- prometheus.Metric, resources []reso
 		var batchData AzureBatchMetricResponse
 		err = json.Unmarshal(batchBody, &batchData)
 		if err != nil {
-			return results, rejected, err
+			return results, refused, err
 		}
 
 		for k, resp := range batchData.Responses {
 			more, split := c.extractMetrics(ch, resources[i+k], resp.HttpStatusCode, resp.Content, done)
-			results = append(results, more...)
 			if split {
-				rejected = append(rejected, resources[i+k])
+				refused = append(refused, refusedRequest{resources[i+k], more})
+			} else {
+				results = append(results, more...)
 			}
 		}
 	}
-	return results, rejected, nil
+	return results, refused, nil
 }
 
 func (c *Collector) batchCollectMetrics(ch chan<- prometheus.Metric, resources []resourceMeta, report *collectionReport) {
-	done := published{resources: map[string]bool{}, series: map[string]bool{}}
+	done := newPublished()
 
-	results, rejected, err := c.collectBatches(ch, resources, done)
+	results, refused, err := c.collectBatches(ch, resources, done)
 	if err != nil {
 		report.fail(err)
 		ch <- prometheus.NewInvalidMetric(azureErrorDesc, err)
 		return
 	}
 
-	// Azure rejects a whole request when it does not accept one of its metrics.
+	// Azure refuses a whole request when it does not accept one of its metrics.
 	// The metric definitions tell which ones have to be kept apart. A request
-	// that is rejected even then is repeated with one metric at a time.
-	ac.loadDefinitions(ac.support.due(rejected))
-	var retry, single []resourceMeta
-	for _, rm := range rejected {
-		retry = append(retry, ac.splitRequest(rm, report)...)
+	// that is refused even then is repeated with one metric at a time.
+	unclear := make([]resourceMeta, 0, len(refused))
+	for _, r := range refused {
+		unclear = append(unclear, r.rm)
 	}
-	more, rejected := c.collectExtra(ch, retry, done)
-	results = append(results, more...)
-	for _, rm := range rejected {
-		single = append(single, rm.singles()...)
+	ac.loadDefinitions(ac.support.due(unclear))
+	for _, split := range []func(resourceMeta) []resourceMeta{
+		func(rm resourceMeta) []resourceMeta { return ac.splitRequest(rm, report) },
+		resourceMeta.singles,
+	} {
+		requests, waiting := followUp(refused, split)
+		var more []metricResult
+		more, refused = c.collectExtra(ch, requests, done)
+		results = append(append(results, waiting...), more...)
 	}
-	more, _ = c.collectExtra(ch, single, done)
-	results = append(results, more...)
 
 	for _, r := range c.explain(ch, results, done) {
 		report.record(r.rm, r.metric, r.outcome)
 	}
+
+	// One-minute metrics have always been exported as 0 when Azure returns a
+	// time stamp without a value. Dashboards and alerts rely on it, the status
+	// tells the two apart. For a metric that only has larger time grains the 0
+	// would be wrong.
+	for _, z := range done.zeros {
+		if def, _, _ := ac.support.lookup(z.rm, z.metric); def.grain == "" {
+			done.export(ch, z.name, z.labels, 0)
+		}
+	}
+}
+
+// followUp splits refused requests up to the limit and returns the outcomes of
+// those that have to wait. Suspects come last, the others are more likely to
+// hold metrics that work.
+func followUp(refused []refusedRequest, split func(resourceMeta) []resourceMeta) (requests []resourceMeta, waiting []metricResult) {
+	for _, suspect := range []bool{false, true} {
+		for _, r := range refused {
+			if r.rm.suspect != suspect {
+				continue
+			}
+			if len(requests) < followUpLimit {
+				requests = append(requests, split(r.rm)...)
+			} else {
+				waiting = append(waiting, r.results...)
+			}
+		}
+	}
+	return requests, waiting
 }
 
 // collectExtra sends follow-up requests. The values of the first requests are
 // already exported, so a failure here does not fail the collection.
-func (c *Collector) collectExtra(ch chan<- prometheus.Metric, resources []resourceMeta, done published) ([]metricResult, []resourceMeta) {
-	results, rejected, err := c.collectBatches(ch, resources, done)
+func (c *Collector) collectExtra(ch chan<- prometheus.Metric, resources []resourceMeta, done *published) ([]metricResult, []refusedRequest) {
+	results, refused, err := c.collectBatches(ch, resources, done)
 	if err == nil {
-		return results, rejected
+		return results, refused
 	}
-	log.Printf("Failed to repeat rejected requests: %s", diagnosticText(err.Error()))
+	log.Printf("Failed to repeat refused requests: %s", diagnosticText(err.Error()))
 	answered := map[string]bool{}
 	for _, r := range results {
 		answered[r.rm.resourceURL] = true
 	}
-	for _, rm := range rejected {
-		answered[rm.resourceURL] = true
+	for _, r := range refused {
+		answered[r.rm.resourceURL] = true
 	}
 	for _, rm := range resources {
 		if !answered[rm.resourceURL] {
 			results = append(results, rm.results(metricOutcome{status: statusError, reason: reasonBatchFailed, message: diagnosticText(err.Error())}, false)...)
 		}
 	}
-	return results, rejected
+	return results, refused
 }
 
 // explain finds out why a metric has no value, using the metric definitions of
 // its resource. A metric that only exists with a larger time grain than one
 // minute is collected with that grain.
-func (c *Collector) explain(ch chan<- prometheus.Metric, results []metricResult, done published) []metricResult {
+func (c *Collector) explain(ch chan<- prometheus.Metric, results []metricResult, done *published) []metricResult {
 	var unexplained []resourceMeta
 	for _, r := range results {
-		if r.rejected || r.outcome.status == statusNoData {
+		if r.withoutValue() {
 			unexplained = append(unexplained, r.rm)
 		}
 	}
@@ -330,27 +397,24 @@ func (c *Collector) explain(ch chan<- prometheus.Metric, results []metricResult,
 	explained := make([]metricResult, 0, len(results))
 	var coarse []resourceMeta
 	for _, r := range results {
-		if !r.rejected && r.outcome.status != statusNoData {
-			explained = append(explained, r)
-			continue
+		if r.withoutValue() {
+			def, defined, known := ac.support.lookup(r.rm, r.metric)
+			switch {
+			case defined && def.grain != "" && r.rm.grain == "":
+				coarse = append(coarse, r.rm.single(r.metric, def.grain))
+				continue
+			case r.refused && known && !defined:
+				r.outcome.status, r.outcome.reason = statusUnsupported, reasonNotDefined
+			case !r.refused && defined && !supportsAnyAggregation(def, r.rm.aggregations):
+				r.outcome.reason = reasonAggregationUnsupported
+			}
 		}
-		def, defined, known := ac.support.lookup(r.rm, r.metric)
-		switch {
-		case defined && def.grain != "" && r.rm.grain == "":
-			coarse = append(coarse, r.rm.single(r.metric, def.grain))
-			continue
-		case r.rejected && known && !defined:
-			r.outcome.status, r.outcome.reason = statusUnsupported, reasonNotDefined
-		case !r.rejected && defined && !supportsAnyAggregation(def, r.rm.aggregations):
-			r.outcome.reason = reasonAggregationUnsupported
-		}
-		ac.support.remember(r, known)
 		explained = append(explained, r)
 	}
 	more, _ := c.collectExtra(ch, coarse, done)
-	for _, r := range more {
-		ac.support.remember(r, true)
-		explained = append(explained, r)
+	explained = append(explained, more...)
+	for _, r := range explained {
+		ac.support.answered(r)
 	}
 	return explained
 }
@@ -390,6 +454,8 @@ func (c *Collector) batchLookupResources(resources []resourceMeta) ([]resourceMe
 		}
 
 		if batchBody == nil {
+			// Only azure_resource_info needs the answer, the metrics do not.
+			updatedResources = append(updatedResources, resources[i:j]...)
 			continue
 		}
 		var batchData AzureBatchLookupResponse
@@ -481,6 +547,7 @@ func (c *Collector) Collect(ch chan<- prometheus.Metric) {
 
 	resources = append(resources, completeResources...)
 	c.batchCollectMetrics(ch, resources, report)
+	ac.support.forget()
 }
 
 func handler(w http.ResponseWriter, r *http.Request) {

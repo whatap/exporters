@@ -201,27 +201,37 @@ type metricGroup struct {
 	dimensions   []string
 	top          int
 	grain        string
+	// Azure refused these metrics last time, or their resource has no
+	// definition of them. A refusal must not cost the metrics that work.
+	suspect bool
+}
+
+// plannedMetric is a configured metric and how to ask for it.
+type plannedMetric struct {
+	config.Metric
+	grain   string // time grain, empty for one minute
+	suspect bool   // see metricGroup
 }
 
 // groupMetricsByAggregation groups metrics by their effective aggregation,
 // dimensions and top. A dimension filter applies to every metric in a request,
 // so metrics split by different dimensions (or not split) never share one.
 func groupMetricsByAggregation(metrics []config.Metric, resourceAggregations []string) []metricGroup {
-	return groupMetrics(metrics, resourceAggregations, nil, nil)
+	planned := make([]plannedMetric, 0, len(metrics))
+	for _, m := range metrics {
+		planned = append(planned, plannedMetric{Metric: m})
+	}
+	return groupMetrics(planned, resourceAggregations)
 }
 
-// groupMetrics also separates metrics by time grain and gives every metric in
-// alone its own request. Both are keyed by metric name.
-func groupMetrics(metrics []config.Metric, resourceAggregations []string, grains map[string]string, alone map[string]bool) []metricGroup {
+// groupMetrics also separates metrics by time grain and suspects from others.
+func groupMetrics(metrics []plannedMetric, resourceAggregations []string) []metricGroup {
 	groups := make(map[string]*metricGroup)
 	var order []string
 
 	for _, m := range metrics {
-		aggr := effectiveAggregations(m, resourceAggregations)
-		key := strings.Join(aggr, ",") + "|" + strings.Join(m.Dimensions, ",") + "|" + strconv.Itoa(m.Top) + "|" + grains[m.Name]
-		if alone[m.Name] {
-			key += "|" + m.Name
-		}
+		aggr := effectiveAggregations(m.Metric, resourceAggregations)
+		key := strings.Join(aggr, ",") + "|" + strings.Join(m.Dimensions, ",") + "|" + strconv.Itoa(m.Top) + "|" + m.grain + "|" + strconv.FormatBool(m.suspect)
 		if g, ok := groups[key]; ok {
 			g.metricNames = append(g.metricNames, m.Name)
 		} else {
@@ -231,7 +241,8 @@ func groupMetrics(metrics []config.Metric, resourceAggregations []string, grains
 				aggregations: aggr,
 				dimensions:   m.Dimensions,
 				top:          m.Top,
-				grain:        grains[m.Name],
+				grain:        m.grain,
+				suspect:      m.suspect,
 			}
 		}
 	}

@@ -215,10 +215,19 @@ Azure Monitor REST API는 한 번의 요청에 리소스 1개당 최대 20개의
 Azure는 요청에 수집할 수 없는 메트릭이 하나라도 있으면 요청 전체를 400으로 거절합니다. exporter는 거절된 요청을
 나눠 다시 보내 문제 메트릭만 빼고 나머지를 수집합니다.
 
-1. 거절된 요청이 있으면 그 리소스의 Metric Definitions를 조회합니다(리소스당 6시간에 한 번).
+1. 거절된 요청이 있으면 그 리소스의 Metric Definitions를 조회합니다. 조회한 정의는 6시간 이상 다시 씁니다.
 2. 정의에 없는 메트릭은 따로 떼고 나머지는 다시 묶어 요청합니다. 그래도 거절되면 하나씩 요청합니다.
-3. 거절된 메트릭은 1시간 동안 요청하지 않습니다. 그 뒤 다시 확인하므로 리소스를 업그레이드해 지원되기 시작하면
-   재시작하지 않아도 수집됩니다.
+3. 거절된 메트릭은 다른 메트릭과 섞지 않고 다시 확인합니다. 리소스를 업그레이드해 지원되기 시작하면 재시작하지 않아도
+   수집됩니다. 다시 확인하는 간격은 다음과 같습니다.
+
+| 메트릭 | 다시 확인하는 때 |
+|---|---|
+| 수집된 적이 있음 | 다음 수집. 60번 넘게 연속으로 거절되면 아래 두 줄의 1~2시간 간격 |
+| 수집된 적이 없고 정의에도 없음 | 10~20분 뒤, 그 뒤로는 1~2시간마다 |
+| 수집된 적이 없지만 정의에 있거나 정의를 조회하지 못함 | 다음 수집, 그 뒤로는 2분에서 1~2시간까지 간격을 늘림 |
+
+거절된 메트릭을 찾는 추가 요청은 수집 한 번에 수백 건까지만 보냅니다. 대상이 많으면 처음 몇 번의 수집에 나눠 확인하고,
+아직 확인하지 못한 메트릭은 상태가 `error`로 나옵니다. 거절된 요청은 매번 로그에 남습니다.
 
 1분 단위 값이 없는 메트릭(예: `fileServices`의 `FileCapacity`, 1시간 단위)은 지원하는 가장 작은 시간 단위로 따로
 조회하고, 값이 있는 마지막 구간을 내보냅니다. 조회 범위는 그 시간 단위의 6배입니다. 1분 단위 메트릭의 조회 방식은
@@ -258,15 +267,17 @@ collection_status: summary   # none, summary(기본값), detail
 |---|---|
 | `none` | 없음 |
 | `summary` | `azure_exporter_configured_metrics{resource_type, status}`: 리소스 유형마다 상태별 개수 4개 |
-| `detail` | `summary`에 더해 `azure_exporter_metric_not_collected{resource_group, resource_type, resource_name, metric, aggregations, status, reason}`: `ok`가 아닌 메트릭마다 1개 |
+| `detail` | `summary`에 더해 `azure_exporter_metric_not_collected{resource_group, resource_type, resource_name, metric, aggregations, status, reason}`: `ok`가 아닌 메트릭마다 1개. 하위 리소스면 `sub_resource_name`도 붙습니다 |
 
 `detail`은 문제 메트릭 수만큼 시계열이 늘어납니다. 시계열 수로 과금되는 환경에서는 `/status`로 개수를 먼저 확인합니다.
 
-값이 없는 1분 단위 메트릭은 이전 버전과 같이 0으로 내보냅니다. 실제 0인지 값이 없는 것인지는 상태로 구분합니다.
+Azure가 시각만 주고 값을 주지 않은 1분 단위 메트릭은 이전 버전과 같이 0으로 내보냅니다. 실제 0인지 값이 없는 것인지는
+상태로 구분합니다.
 
 ### 적용 중인 설정 확인
 
 `/config`는 실행 중인 설정을 YAML로 보여 줍니다. `credentials`는 값 대신 설정 여부(`(set)`, `(not set)`)만 나옵니다.
+`/status`에 나오는 Azure 메시지에서도 구독, 테넌트, 클라이언트 ID를 `(hidden)`으로 가립니다.
 
 The `metric_namespace` property is optional for all filtering types.
 When the metric namespace is specified, it will be added as a prefix of the metric name.
@@ -283,7 +294,8 @@ List of resource types to include (corresponds to the `Resource type` column in 
 스토리지 계정의 하위 서비스(`blobServices`, `fileServices`, `queueServices`, `tableServices`)도 지정할 수 있습니다.
 리소스 그룹의 스토리지 계정을 찾아 `/fileServices/default` 같은 하위 리소스를 자동으로 수집하므로 계정이 늘어도 설정을
 바꾸지 않아도 됩니다. 그 서비스를 제공하지 않는 종류의 계정은 건너뜁니다. 이름 필터는 스토리지 계정 이름에 적용됩니다.
-`resource_tags`에서도 같습니다.
+`resource_tags`에서도 태그가 붙은 스토리지 계정의 하위 서비스를 수집합니다. 다만 하위 서비스에는 태그가 없어
+`azure_resource_info`에 `tag_*` 라벨이 붙지 않습니다.
 
 ```yaml
 resource_groups:
@@ -316,7 +328,7 @@ Name of the tag to be filtered against.
 `resource_tag_value`:
 Value of the tag to be filtered against.
 
-`resource_types`: optional list of types kept in the list of resources gathered by tag. If none are specified, then all the resources are kept. All defined metrics must exist for each processed resource.
+`resource_types`: optional list of types kept in the list of resources gathered by tag. If none are specified, then all the resources are kept. Metrics that a resource does not support are left out for that resource, see [미지원 메트릭 처리](#미지원-메트릭-처리).
 
 ### Retrieving Metric definitions
 

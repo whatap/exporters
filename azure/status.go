@@ -6,6 +6,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"sort"
 	"strings"
 	"sync"
@@ -29,6 +30,8 @@ type metricRecord struct {
 	Status          string `json:"status"`
 	Reason          string `json:"reason,omitempty"`
 	Message         string `json:"message,omitempty"`
+
+	labels map[string]string // resource labels as on the exported values
 }
 
 // collectionReport compares what is configured with what one collection got.
@@ -59,14 +62,26 @@ func (r *collectionReport) record(rm resourceMeta, metric string, outcome metric
 		Aggregations:    strings.Join(rm.aggregations, ","),
 		Status:          outcome.status,
 		Reason:          outcome.reason,
-		Message:         outcome.message,
+		Message:         hideIdentifiers(outcome.message),
+		labels:          CreateResourceLabels((&url.URL{Path: metricsPath(rm.resourceID)}).String()),
 	})
 	r.Total++
 	r.Counts[outcome.status]++
 }
 
 func (r *collectionReport) fail(err error) {
-	r.Error = diagnosticText(err.Error())
+	r.Error = hideIdentifiers(diagnosticText(err.Error()))
+}
+
+// hideIdentifiers removes from Azure's messages what /config does not show
+// either: the status can be read on the web.
+func hideIdentifiers(text string) string {
+	for _, id := range []string{sc.C.Credentials.SubscriptionID, sc.C.Credentials.TenantID, sc.C.Credentials.ClientID} {
+		if id != "" {
+			text = strings.ReplaceAll(text, id, "(hidden)")
+		}
+	}
+	return text
 }
 
 // finish orders the records: what needs attention first.
@@ -119,12 +134,9 @@ func (r *collectionReport) export(ch chan<- prometheus.Metric, mode string) {
 		if m.Status == statusOK {
 			continue
 		}
-		labels := map[string]string{
-			"resource_group": m.ResourceGroup, "resource_type": m.ResourceType, "resource_name": m.ResourceName,
-			"metric": m.Metric, "aggregations": m.Aggregations, "status": m.Status, "reason": m.Reason,
-		}
-		if m.SubResourceName != "" {
-			labels["sub_resource_name"] = m.SubResourceName
+		labels := map[string]string{"metric": m.Metric, "aggregations": m.Aggregations, "status": m.Status, "reason": m.Reason}
+		for k, v := range m.labels {
+			labels[k] = v
 		}
 		// The same metric may be configured twice. A repeated series would
 		// make the whole scrape fail.

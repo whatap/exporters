@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"hash/fnv"
 	"log"
 	"net/http"
 	"net/url"
@@ -24,24 +25,33 @@ const (
 
 var metricStatuses = []string{statusOK, statusNoData, statusUnsupported, statusError}
 
-// Reasons this exporter assigns itself. For rejected requests the reason is the
+// Reasons this exporter assigns itself. For refused requests the reason is the
 // Azure error code.
 const (
 	reasonNoValue                = "no_value"
 	reasonAggregationUnsupported = "aggregation_not_supported"
 	reasonNotDefined             = "not_in_metric_definitions"
 	reasonBatchFailed            = "batch_request_failed"
+	reasonUnreadable             = "unreadable_response"
 )
 
 var (
 	// A definition lists what a resource supports. It is only looked up for
-	// resources that had a metric without a value or a rejected request.
+	// resources that had a metric without a value or a refused request.
 	definitionTTL      = 6 * time.Hour
 	definitionErrorTTL = 10 * time.Minute
-	// A metric Azure rejected is left out of the requests for this long, then
-	// asked for again: the resource may have been upgraded in the meantime.
-	rejectionTTL = time.Hour
+
+	// How long a metric that was never collected is left out of the requests
+	// after Azure refused it once, twice and so on in a row. Azure also refuses
+	// metrics it supports now and then, so only a metric that is missing from
+	// the definitions of its resource is left out after the first refusal.
+	pauses          = []time.Duration{0, 2 * time.Minute, 5 * time.Minute, 10 * time.Minute, 20 * time.Minute, time.Hour}
+	pausesUndefined = []time.Duration{10 * time.Minute, time.Hour}
 )
+
+// A metric that was collected before is only left out after Azure refused it
+// more often than this in a row.
+const patience = 60
 
 // Time grains of Azure Monitor. A request without an interval uses PT1M.
 var timeGrains = map[string]time.Duration{
@@ -64,46 +74,72 @@ type metricDefinition struct {
 	grain        string // empty when one-minute values exist or it is unknown
 }
 
-type definitionEntry struct {
-	expires time.Time
-	metrics map[string]metricDefinition // by lower-case metric name, nil when the lookup failed
-}
-
 type metricOutcome struct {
 	status  string
 	reason  string
 	message string
 }
 
-type rejection struct {
-	metricOutcome
-	expires time.Time
+// verdict is how Azure answered the requests for one metric so far.
+type verdict struct {
+	works    bool          // Azure accepted it before
+	refusals int           // in a row
+	outcome  metricOutcome // of the last refusal
+	until    time.Time     // the metric is left out until then
+}
+
+// resourceSupport is what is known about one resource and metric namespace.
+type resourceSupport struct {
+	used        time.Time                   // last collection that asked for it
+	definitions map[string]metricDefinition // by lower-case metric name, nil while unknown
+	expires     time.Time                   // when to read the definitions again
+	verdicts    map[string]verdict
+}
+
+// undefined tells whether the metric is missing from the known definitions.
+func (e *resourceSupport) undefined(metric string) bool {
+	_, defined := e.definitions[strings.ToLower(metric)]
+	return e.definitions != nil && !defined
 }
 
 // metricSupport remembers per resource what Azure supports, so that one
 // unsupported metric does not cost the other metrics of the same request.
 type metricSupport struct {
-	mu          sync.Mutex
-	now         func() time.Time
-	definitions map[string]definitionEntry
-	rejections  map[string]rejection
+	mu        sync.Mutex
+	now       func() time.Time
+	resources map[string]*resourceSupport
 }
 
 func newMetricSupport() *metricSupport {
-	return &metricSupport{
-		now:         time.Now,
-		definitions: map[string]definitionEntry{},
-		rejections:  map[string]rejection{},
+	return &metricSupport{now: time.Now, resources: map[string]*resourceSupport{}}
+}
+
+func supportKey(rm resourceMeta) string {
+	return strings.ToLower(rm.resourceID + "|" + rm.metricNamespace)
+}
+
+// verdictKey tells apart the forms in which a metric can be asked for: Azure
+// may refuse one of them only.
+func verdictKey(rm resourceMeta, metric string) string {
+	return strings.ToLower(metric) + "|" + strings.Join(rm.aggregations, ",") + "|" +
+		strings.Join(rm.dimensions, ",") + "|" + strconv.Itoa(rm.top)
+}
+
+// spread extends d by up to its own length, always by the same share for one
+// key. What was learned in one collection is then not checked again in one.
+func spread(d time.Duration, key string) time.Duration {
+	h := fnv.New32a()
+	h.Write([]byte(key))
+	return d + d*time.Duration(h.Sum32()%1000)/1000
+}
+
+// entry returns what is known about the resource of rm, the caller holds mu.
+func (s *metricSupport) entry(rm resourceMeta) *resourceSupport {
+	key := supportKey(rm)
+	if s.resources[key] == nil {
+		s.resources[key] = &resourceSupport{used: s.now(), verdicts: map[string]verdict{}}
 	}
-}
-
-func definitionKey(resourceID, namespace string) string {
-	return strings.ToLower(resourceID + "|" + namespace)
-}
-
-func rejectionKey(rm resourceMeta, metric string) string {
-	return definitionKey(rm.resourceID, rm.metricNamespace) + "|" + strings.ToLower(metric) + "|" +
-		strings.Join(rm.aggregations, ",") + "|" + strings.Join(rm.dimensions, ",") + "|" + strconv.Itoa(rm.top)
+	return s.resources[key]
 }
 
 // lookup returns the known definition of a metric. known is false until the
@@ -111,11 +147,11 @@ func rejectionKey(rm resourceMeta, metric string) string {
 func (s *metricSupport) lookup(rm resourceMeta, metric string) (def metricDefinition, defined, known bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	entry := s.definitions[definitionKey(rm.resourceID, rm.metricNamespace)]
-	if entry.metrics == nil {
+	e := s.resources[supportKey(rm)]
+	if e == nil || e.definitions == nil {
 		return metricDefinition{}, false, false
 	}
-	def, defined = entry.metrics[strings.ToLower(metric)]
+	def, defined = e.definitions[strings.ToLower(metric)]
 	return def, defined, true
 }
 
@@ -127,9 +163,8 @@ func (s *metricSupport) due(resources []resourceMeta) []resourceMeta {
 	var due []resourceMeta
 	seen := map[string]bool{}
 	for _, rm := range resources {
-		key := definitionKey(rm.resourceID, rm.metricNamespace)
-		entry, ok := s.definitions[key]
-		if !seen[key] && (!ok || !s.now().Before(entry.expires)) {
+		key := supportKey(rm)
+		if e := s.resources[key]; !seen[key] && (e == nil || !s.now().Before(e.expires)) {
 			due = append(due, rm)
 		}
 		seen[key] = true
@@ -137,74 +172,93 @@ func (s *metricSupport) due(resources []resourceMeta) []resourceMeta {
 	return due
 }
 
+// storeDefinitions keeps the definitions of a resource. nil means that they
+// could not be read: what was read before is still the best information.
 func (s *metricSupport) storeDefinitions(rm resourceMeta, metrics map[string]metricDefinition) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	key := definitionKey(rm.resourceID, rm.metricNamespace)
-	if metrics == nil {
-		// Keep what was read before, it is still the best information.
-		s.definitions[key] = definitionEntry{expires: s.now().Add(definitionErrorTTL), metrics: s.definitions[key].metrics}
-		return
+	e, ttl := s.entry(rm), definitionErrorTTL
+	if metrics != nil {
+		e.definitions, ttl = metrics, definitionTTL
 	}
-	s.definitions[key] = definitionEntry{expires: s.now().Add(definitionTTL), metrics: metrics}
+	e.expires = s.now().Add(spread(ttl, supportKey(rm)))
 }
 
-// remember leaves a rejected metric out of the next requests. Without the
-// definitions of the resource the verdict is less certain and kept shorter.
-func (s *metricSupport) remember(r metricResult, definitionsKnown bool) {
-	if !r.rejected {
-		return
-	}
-	ttl := rejectionTTL
-	if !definitionsKnown {
-		ttl = definitionErrorTTL
+// answered remembers whether Azure accepted the request for a metric.
+func (s *metricSupport) answered(r metricResult) {
+	if r.outcome.status == statusError && !r.refused {
+		return // throttled or failed, which tells nothing about the metric
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.rejections[rejectionKey(r.rm, r.metric)] = rejection{metricOutcome: r.outcome, expires: s.now().Add(ttl)}
+	e, key := s.entry(r.rm), verdictKey(r.rm, r.metric)
+	if !r.refused {
+		e.verdicts[key] = verdict{works: true}
+		return
+	}
+	v := e.verdicts[key]
+	v.refusals++
+	v.outcome, v.until = r.outcome, s.now()
+	if !v.works || v.refusals > patience {
+		steps := pauses
+		if e.undefined(r.metric) {
+			steps = pausesUndefined
+		}
+		v.until = v.until.Add(spread(steps[min(v.refusals, len(steps))-1], supportKey(r.rm)+key))
+	}
+	e.verdicts[key] = v
 }
 
-func (s *metricSupport) rejected(rm resourceMeta, metric string) (metricOutcome, bool) {
+// plan tells how to ask for a metric. One that is left out for now is returned
+// with its last outcome.
+func (s *metricSupport) plan(rm resourceMeta, metric string) (p plannedMetric, leftOut *metricOutcome) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	key := rejectionKey(rm, metric)
-	r, ok := s.rejections[key]
-	if !ok {
-		return metricOutcome{}, false
+	e := s.resources[supportKey(rm)]
+	if e == nil {
+		return p, nil
 	}
-	if !s.now().Before(r.expires) {
-		delete(s.rejections, key)
-		return metricOutcome{}, false
+	e.used = s.now()
+	v := e.verdicts[verdictKey(rm, metric)]
+	if v.refusals > 0 && s.now().Before(v.until) {
+		return p, &v.outcome
 	}
-	return r.metricOutcome, true
+	p.grain = e.definitions[strings.ToLower(metric)].grain
+	p.suspect = v.refusals > 0 || !v.works && e.undefined(metric)
+	return p, nil
+}
+
+// forget drops resources that are no longer collected.
+func (s *metricSupport) forget() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for key, e := range s.resources {
+		if s.now().Sub(e.used) > definitionTTL {
+			delete(s.resources, key)
+		}
+	}
 }
 
 // planRequests turns the metrics configured for one resource into requests.
-// Metrics Azure rejected recently are reported instead of requested. A metric
-// that is missing from the known definitions is asked for on its own, and a
-// metric without one-minute values is asked for with its smallest time grain.
+// Metrics Azure refused recently are reported instead of requested.
 func (ac *AzureClient) planRequests(base resourceMeta, metrics []config.Metric, resourceAggregations []string, report *collectionReport) []resourceMeta {
-	var requested []config.Metric
-	grains := map[string]string{}
-	alone := map[string]bool{}
+	var planned []plannedMetric
 	for _, m := range metrics {
 		probe := base
 		probe.aggregations = effectiveAggregations(m, resourceAggregations)
 		probe.dimensions = m.Dimensions
 		probe.top = m.Top
-		if outcome, ok := ac.support.rejected(probe, m.Name); ok {
-			report.record(probe, m.Name, outcome)
+		p, leftOut := ac.support.plan(probe, m.Name)
+		if leftOut != nil {
+			report.record(probe, m.Name, *leftOut)
 			continue
 		}
-		if def, defined, known := ac.support.lookup(base, m.Name); known {
-			alone[m.Name] = !defined
-			grains[m.Name] = def.grain
-		}
-		requested = append(requested, m)
+		p.Metric = m
+		planned = append(planned, p)
 	}
 
 	var requests []resourceMeta
-	for _, group := range groupMetrics(requested, resourceAggregations, grains, alone) {
+	for _, group := range groupMetrics(planned, resourceAggregations) {
 		requests = append(requests, base.withMetrics(group))
 	}
 	return requests
@@ -218,6 +272,7 @@ func (rm resourceMeta) withMetrics(group metricGroup) resourceMeta {
 	rm.dimensions = group.dimensions
 	rm.top = group.top
 	rm.grain = group.grain
+	rm.suspect = group.suspect
 	rm.resourceURL = metricRequestURL(rm.resourceID, rm.metricNamespace, rm.metrics, rm.aggregations, rm.dimensions, rm.top, rm.grain)
 	return rm
 }
@@ -241,7 +296,7 @@ func (rm resourceMeta) singles() []resourceMeta {
 	return requests
 }
 
-// splitRequest turns a rejected request into requests Azure can accept, as far
+// splitRequest turns a refused request into requests Azure can accept, as far
 // as the definitions of the resource tell, or else into one per metric.
 func (ac *AzureClient) splitRequest(rm resourceMeta, report *collectionReport) []resourceMeta {
 	metrics := make([]config.Metric, 0, len(rm.metricNames))
@@ -295,8 +350,9 @@ func parseDefinitions(rm resourceMeta, httpStatusCode int, content json.RawMessa
 		return nil
 	}
 	var response AzureMetricDefinitionResponse
-	if err := json.Unmarshal(content, &response); err != nil || len(response.MetricDefinitionResponses) == 0 {
-		log.Printf("No metric definitions for resource %s", diagnosticText(rm.resourceID))
+	// An empty list is an answer too: some types of resources have no metrics.
+	if err := json.Unmarshal(content, &response); err != nil || response.MetricDefinitionResponses == nil {
+		log.Printf("No metric definitions in the response for resource %s", diagnosticText(rm.resourceID))
 		return nil
 	}
 	metrics := make(map[string]metricDefinition, len(response.MetricDefinitionResponses))

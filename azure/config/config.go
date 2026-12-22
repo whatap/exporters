@@ -211,8 +211,8 @@ type Credentials struct {
 }
 
 // Redacted returns the configuration in use as YAML. Every credential field is
-// replaced by a marker that only tells whether it is set. All other fields are
-// known to hold no secrets, because unknown fields are refused when loading.
+// replaced by a marker that only tells whether it is set. The other fields hold
+// no secrets: unknown ones, which could, are refused when loading or left out.
 func (c *Config) Redacted() ([]byte, error) {
 	mark := func(s string) string {
 		if s == "" {
@@ -226,6 +226,11 @@ func (c *Config) Redacted() ([]byte, error) {
 		ClientID:       mark(c.Credentials.ClientID),
 		ClientSecret:   mark(c.Credentials.ClientSecret),
 		TenantID:       mark(c.Credentials.TenantID),
+	}
+	// Tag entries are the only ones that accept unknown fields.
+	shown.ResourceTags = append([]ResourceTag(nil), c.ResourceTags...)
+	for i := range shown.ResourceTags {
+		shown.ResourceTags[i].XXX = nil
 	}
 	return yaml.Marshal(&shown)
 }

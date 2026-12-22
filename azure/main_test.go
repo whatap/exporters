@@ -241,8 +241,8 @@ func TestCollectContinuesAfterBadBatch(t *testing.T) {
 						}
 					}
 				}
-				if phase == "lookup" && len(fake.metricRequests) != 1 {
-					t.Errorf("failed lookup must be skipped, metric requests = %d", len(fake.metricRequests))
+				if phase == "lookup" && len(fake.metricRequests) != 2 {
+					t.Errorf("the metrics do not need the lookup, metric requests = %d", len(fake.metricRequests))
 				}
 			})
 		}
@@ -310,7 +310,7 @@ func TestMetricDiagnosticURLRedaction(t *testing.T) {
 	logs := captureDiagnosticLogs(t)
 	rawURL := "https://user:synthetic-pass@example.invalid/path?metricnames=One%2CTwo&sig=synthetic-signature"
 	rm := resourceMeta{resourceID: "/synthetic/resource", resourceURL: rawURL, metrics: "One,Two", aggregations: []string{"Total", "Count"}}
-	(&Collector{}).extractMetrics(nil, rm, 400, json.RawMessage(`{"code":"BadRequest","message":"bad metric"}`), published{})
+	(&Collector{}).extractMetrics(nil, rm, 400, json.RawMessage(`{"code":"BadRequest","message":"bad metric"}`), newPublished())
 	text := logs.String()
 	prefix, suffix, ok := strings.Cut(strings.TrimSuffix(text, "\n"), " URL=")
 	if !ok || !strings.Contains(prefix, "metrics=One,Two aggregations=Total,Count code=BadRequest message=bad metric") || !strings.HasPrefix(suffix, "https://") {

@@ -125,7 +125,10 @@ type AzureResource struct {
 	Tags         map[string]string `json:"tags" pretty:"tags"`
 	ManagedBy    string            `json:"managedBy" pretty:"managed_by"`
 	Subscription string            `pretty:"azure_subscription"`
-	Kind         string            `json:"kind"` // not a label
+
+	// Only read for storage accounts. Any other type may use its own form.
+	Kind json.RawMessage `json:"kind"`
+	Sku  json.RawMessage `json:"sku"`
 }
 
 type APIVersionResponse struct {
