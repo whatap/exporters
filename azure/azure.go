@@ -11,7 +11,10 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/RobustPerception/azure_metrics_exporter/config"
 )
@@ -40,9 +43,10 @@ type metricDefinitionResponse struct {
 		LocalizedValue string `json:"localizedValue"`
 		Value          string `json:"value"`
 	} `json:"name"`
-	PrimaryAggregationType string `json:"primaryAggregationType"`
-	ResourceID             string `json:"resourceId"`
-	Unit                   string `json:"unit"`
+	PrimaryAggregationType    string   `json:"primaryAggregationType"`
+	SupportedAggregationTypes []string `json:"supportedAggregationTypes"`
+	ResourceID                string   `json:"resourceId"`
+	Unit                      string   `json:"unit"`
 }
 
 // MetricNamespaceCollectionResponse represents metric namespace response for a given resource from Azure.
@@ -72,14 +76,7 @@ type AzureMetricValueResponse struct {
 				} `json:"name"`
 				Value string `json:"value"`
 			} `json:"metadatavalues"`
-			Data []struct {
-				TimeStamp string  `json:"timeStamp"`
-				Total     float64 `json:"total"`
-				Average   float64 `json:"average"`
-				Minimum   float64 `json:"minimum"`
-				Maximum   float64 `json:"maximum"`
-				Count     float64 `json:"count"`
-			} `json:"data"`
+			Data []metricPoint `json:"data"`
 		} `json:"timeseries"`
 		ID   string `json:"id"`
 		Name struct {
@@ -89,16 +86,23 @@ type AzureMetricValueResponse struct {
 		Type string `json:"type"`
 		Unit string `json:"unit"`
 	} `json:"value"`
-	APIError struct {
-		Code    string `json:"code"`
-		Message string `json:"message"`
-	} `json:"error"`
+}
+
+// metricPoint is one interval of a time series. Azure leaves out an aggregation
+// that has no value in the interval.
+type metricPoint struct {
+	TimeStamp string   `json:"timeStamp"`
+	Total     *float64 `json:"total"`
+	Average   *float64 `json:"average"`
+	Minimum   *float64 `json:"minimum"`
+	Maximum   *float64 `json:"maximum"`
+	Count     *float64 `json:"count"`
 }
 
 type AzureBatchMetricResponse struct {
 	Responses []struct {
-		HttpStatusCode int                      `json:"httpStatusCode"`
-		Content        AzureMetricValueResponse `json:"content"`
+		HttpStatusCode int             `json:"httpStatusCode"`
+		Content        json.RawMessage `json:"content"`
 	} `json:"responses"`
 }
 
@@ -121,6 +125,10 @@ type AzureResource struct {
 	Tags         map[string]string `json:"tags" pretty:"tags"`
 	ManagedBy    string            `json:"managedBy" pretty:"managed_by"`
 	Subscription string            `pretty:"azure_subscription"`
+
+	// Only read for storage accounts. Any other type may use its own form.
+	Kind json.RawMessage `json:"kind"`
+	Sku  json.RawMessage `json:"sku"`
 }
 
 type APIVersionResponse struct {
@@ -191,9 +199,17 @@ func (m *APIVersionMap) findBy(resourceType string) string {
 // AzureClient represents our client to talk to the Azure api
 type AzureClient struct {
 	client               *http.Client
+	tokenMu              sync.RWMutex // guards the token and its expiry
 	accessToken          string
 	accessTokenExpiresOn time.Time
 	APIVersions          APIVersionMap
+	support              *metricSupport
+}
+
+func (ac *AzureClient) token() string {
+	ac.tokenMu.RLock()
+	defer ac.tokenMu.RUnlock()
+	return ac.accessToken
 }
 
 // NewAzureClient returns an Azure client to talk the Azure API
@@ -202,6 +218,7 @@ func NewAzureClient() *AzureClient {
 		client:               &http.Client{},
 		accessToken:          "",
 		accessTokenExpiresOn: time.Time{},
+		support:              newMetricSupport(),
 	}
 }
 
@@ -211,9 +228,9 @@ func (ac *AzureClient) getAccessToken() error {
 	if len(sc.C.Credentials.ClientID) == 0 {
 		log.Printf("Using managed identity")
 		target := fmt.Sprintf("http://169.254.169.254/metadata/identity/oauth2/token?resource=%s&api-version=2018-02-01", sc.C.ResourceManagerURL)
-		req, err := http.NewRequest("GET", target, nil)
-		if err != nil {
-			return fmt.Errorf("Error getting token against Azure MSI endpoint: %v", err)
+		req, reqErr := http.NewRequest("GET", target, nil)
+		if reqErr != nil {
+			return fmt.Errorf("Error getting token against Azure MSI endpoint: %v", reqErr)
 		}
 		req.Header.Add("Metadata", "true")
 		resp, err = ac.client.Do(req)
@@ -245,12 +262,14 @@ func (ac *AzureClient) getAccessToken() error {
 	if err != nil {
 		return fmt.Errorf("Error unmarshalling response body: %v", err)
 	}
-	ac.accessToken = data["access_token"].(string)
+	accessToken := data["access_token"].(string)
 	expiresOn, err := strconv.ParseInt(data["expires_on"].(string), 10, 64)
 	if err != nil {
 		return fmt.Errorf("Error ParseInt of expires_on failed: %v", err)
 	}
-	ac.accessTokenExpiresOn = time.Unix(expiresOn, 0).UTC()
+	ac.tokenMu.Lock()
+	defer ac.tokenMu.Unlock()
+	ac.accessToken, ac.accessTokenExpiresOn = accessToken, time.Unix(expiresOn, 0).UTC()
 
 	return nil
 }
@@ -333,7 +352,7 @@ func (ac *AzureClient) getAzureMetricDefinitionResponse(resource string, metricN
 	if err != nil {
 		return nil, fmt.Errorf("Error creating HTTP request: %v", err)
 	}
-	req.Header.Set("Authorization", "Bearer "+ac.accessToken)
+	req.Header.Set("Authorization", "Bearer "+ac.token())
 	resp, err := ac.client.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("Error: %v", err)
@@ -365,7 +384,7 @@ func (ac *AzureClient) getMetricNamespaceCollectionResponse(resource string) (*M
 	if err != nil {
 		return nil, fmt.Errorf("Error creating HTTP request: %v", err)
 	}
-	req.Header.Set("Authorization", "Bearer "+ac.accessToken)
+	req.Header.Set("Authorization", "Bearer "+ac.token())
 	resp, err := ac.client.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("Error: %v", err)
@@ -412,7 +431,7 @@ func (ac *AzureClient) listFromResourceGroup(resourceGroup string, resourceTypes
 	apiVersion := "2018-02-01"
 
 	var filterTypesElements []string
-	for _, filterType := range resourceTypes {
+	for _, filterType := range listedTypes(resourceTypes) {
 		filterTypesElements = append(filterTypesElements, fmt.Sprintf("resourcetype eq '%s'", filterType))
 	}
 	filterTypes := url.QueryEscape(strings.Join(filterTypesElements, " or "))
@@ -429,7 +448,7 @@ func (ac *AzureClient) listFromResourceGroup(resourceGroup string, resourceTypes
 	if err != nil {
 		return nil, fmt.Errorf("Error unmarshalling response body: %v", err)
 	}
-	return data.extendResources(), nil
+	return expandStorageServices(data.extendResources(), resourceTypes), nil
 }
 
 // Returns all resource with the given couple tagname, tagvalue
@@ -458,9 +477,9 @@ func (ac *AzureClient) listByTag(tagName string, tagValue string, types []string
 	}
 
 	if len(types) > 0 {
-		data.Value = data.filterTypesInResourceList(types)
+		data.Value = data.filterTypesInResourceList(listedTypes(types))
 	}
-	return data.extendResources(), nil
+	return expandStorageServices(data.extendResources(), types), nil
 }
 
 func (ac *AzureClient) listAPIVersions() error {
@@ -508,7 +527,7 @@ func getAzureMonitorResponse(azureManagementEndpoint string) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("Error creating HTTP request: %v", err)
 	}
-	req.Header.Set("Authorization", "Bearer "+ac.accessToken)
+	req.Header.Set("Authorization", "Bearer "+ac.token())
 	resp, err := ac.client.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("Error: %v", err)
@@ -573,7 +592,9 @@ func (ac *AzureClient) filterResources(resources []AzureResource, resourceGroup 
 
 func (ac *AzureClient) refreshAccessToken() error {
 	now := time.Now().UTC()
+	ac.tokenMu.RLock()
 	refreshAt := ac.accessTokenExpiresOn.Add(-10 * time.Minute)
+	ac.tokenMu.RUnlock()
 
 	if now.After(refreshAt) {
 		err := ac.getAccessToken()
@@ -594,6 +615,16 @@ type batchRequest struct {
 }
 
 func resourceURLFrom(resource string, metricNamespace string, metricNames string, aggregations []string, dimensions []string, top int) string {
+	return metricRequestURL(resource, metricNamespace, metricNames, aggregations, dimensions, top, "")
+}
+
+func metricsPath(resource string) string {
+	return fmt.Sprintf("/subscriptions/%s%s/providers/microsoft.insights/metrics", sc.C.Credentials.SubscriptionID, resource)
+}
+
+// metricRequestURL returns the URL of a metrics request. Without a time grain
+// Azure uses one minute.
+func metricRequestURL(resource string, metricNamespace string, metricNames string, aggregations []string, dimensions []string, top int, grain string) string {
 	apiVersion := "2018-01-01"
 	if len(dimensions) > 0 {
 		// Multi-dimensional metric values need 2019-07-01 or later. Requests
@@ -601,13 +632,7 @@ func resourceURLFrom(resource string, metricNamespace string, metricNames string
 		apiVersion = "2019-07-01"
 	}
 
-	path := fmt.Sprintf(
-		"/subscriptions/%s%s/providers/microsoft.insights/metrics",
-		sc.C.Credentials.SubscriptionID,
-		resource,
-	)
-
-	endTime, startTime := GetTimes()
+	endTime, startTime := metricTimes(grain)
 
 	values := url.Values{}
 	if metricNames != "" {
@@ -619,6 +644,9 @@ func resourceURLFrom(resource string, metricNamespace string, metricNames string
 	filtered := filterAggregations(aggregations)
 	values.Add("aggregation", strings.Join(filtered, ","))
 	values.Add("timespan", fmt.Sprintf("%s/%s", startTime, endTime))
+	if grain != "" {
+		values.Add("interval", grain)
+	}
 	values.Add("api-version", apiVersion)
 	if len(dimensions) > 0 {
 		// "<dimension> eq '*'" returns one time series per dimension value.
@@ -634,12 +662,135 @@ func resourceURLFrom(resource string, metricNamespace string, metricNames string
 	}
 
 	url := url.URL{
-		Path:     path,
+		Path:     metricsPath(resource),
 		RawQuery: values.Encode(),
 	}
 	return url.String()
 }
 
+// Diagnostics are untrusted response data. Redact before truncating so that a
+// credential crossing the byte limit cannot leak its prefix.
+var diagnosticHeader = regexp.MustCompile(`(?im)(authorization|proxy-authorization|cookie|set-cookie|x-[a-z0-9-]+)\s*:\s*[^\r\n]*`)
+var diagnosticSecret = regexp.MustCompile(`(?i)(["']?(?:access[_-]?token|refresh[_-]?token|client[_-]?secret|password|api[_-]?key|sig|signature|token|secret)["']?\s*[:=]\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^&\s,;}]+)`)
+var diagnosticUserinfo = regexp.MustCompile(`(https?://)[^/\s@]+@`)
+
+func redactDiagnosticText(text string) string {
+	// Decode percent escapes before matching credentials in URLs or messages.
+	if decoded, err := url.PathUnescape(text); err == nil {
+		text = decoded
+	}
+	text = diagnosticHeader.ReplaceAllString(text, "$1: [REDACTED]")
+	text = diagnosticSecret.ReplaceAllString(text, "${1}[REDACTED]")
+	text = diagnosticUserinfo.ReplaceAllString(text, "${1}[REDACTED]@")
+	for _, secret := range []string{ac.token(), sc.C.Credentials.ClientSecret} {
+		if secret != "" {
+			text = strings.ReplaceAll(text, secret, "[REDACTED]")
+		}
+	}
+	return strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) || r == '\u2028' || r == '\u2029' {
+			return ' '
+		}
+		return r
+	}, text)
+}
+
+func sensitiveDiagnosticKey(key string) bool {
+	normalized := strings.ToLower(strings.NewReplacer("-", "", "_", "").Replace(key))
+	switch normalized {
+	case "headers", "authorization", "proxyauthorization", "cookie", "setcookie", "accesstoken", "refreshtoken", "clientsecret", "password", "apikey", "sig", "signature", "token", "secret":
+		return true
+	}
+	return strings.HasPrefix(strings.ToLower(key), "x-")
+}
+
+// Walk valid JSON in wire order, retaining whitespace and unaffected bytes.
+// Decoder offsets let us replace complete sensitive values (including headers)
+// without reordering the body or interpreting escaped quotes as delimiters.
+func redactDiagnosticJSON(text string) string {
+	decoder := json.NewDecoder(strings.NewReader(text))
+	decoder.UseNumber()
+	var out strings.Builder
+	var copied int64
+	replace := func(start, end int64, replacement string) {
+		out.WriteString(text[copied:start])
+		out.WriteString(replacement)
+		copied = end
+	}
+	var walk func()
+	walk = func() {
+		token, _ := decoder.Token() // The caller has already validated the JSON.
+		end := decoder.InputOffset()
+		switch value := token.(type) {
+		case string:
+			redacted := redactDiagnosticText(value)
+			if redacted != value {
+				// Locate the opening quote, accounting for escaped quotes.
+				start := end - 2
+				for start >= copied {
+					if text[start] == '"' {
+						backslashes := 0
+						for i := start - 1; i >= copied && text[i] == '\\'; i-- {
+							backslashes++
+						}
+						if backslashes%2 == 0 {
+							break
+						}
+					}
+					start--
+				}
+				encoded, _ := json.Marshal(redacted)
+				replace(start, end, string(encoded))
+			}
+		case json.Delim:
+			for decoder.More() {
+				if value == '{' {
+					key, _ := decoder.Token()
+					if sensitiveDiagnosticKey(key.(string)) {
+						start := decoder.InputOffset()
+						for text[start] == ':' || unicode.IsSpace(rune(text[start])) {
+							start++
+						}
+						var raw json.RawMessage
+						_ = decoder.Decode(&raw)
+						replace(start, decoder.InputOffset(), `"[REDACTED]"`)
+						continue
+					}
+				}
+				walk()
+			}
+			_, _ = decoder.Token()
+		}
+	}
+	walk()
+	out.WriteString(text[copied:])
+	return out.String()
+}
+
+func diagnosticText(text string) string {
+	if json.Valid([]byte(text)) {
+		text = redactDiagnosticJSON(text)
+	} else {
+		text = redactDiagnosticText(text)
+	}
+	text = strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) || r == '\u2028' || r == '\u2029' {
+			return ' '
+		}
+		return r
+	}, text)
+	const limit = 1000
+	if len(text) > limit {
+		text = text[:limit]
+		for !utf8.ValidString(text) {
+			text = text[:len(text)-1]
+		}
+	}
+	return text
+}
+
+// A nil body with no error means the rejected batch was logged and should be
+// skipped; transport/read/JSON errors retain their existing scrape semantics.
 func (ac *AzureClient) getBatchResponseBody(urls []string) ([]byte, error) {
 
 	rmBaseURL := sc.C.ResourceManagerURL
@@ -667,7 +818,7 @@ func (ac *AzureClient) getBatchResponseBody(urls []string) ([]byte, error) {
 		return nil, fmt.Errorf("Error creating HTTP request: %v", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+ac.accessToken)
+	req.Header.Set("Authorization", "Bearer "+ac.token())
 
 	resp, err := ac.client.Do(req)
 	if err != nil {
@@ -678,6 +829,20 @@ func (ac *AzureClient) getBatchResponseBody(urls []string) ([]byte, error) {
 	body, err := ioutil.ReadAll(resp.Body)
 	if err != nil {
 		return nil, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		log.Printf("Azure batch failed: status=%d requests=%d body=%s", resp.StatusCode, len(urls), diagnosticText(string(body)))
+		return nil, nil
+	}
+	var envelope struct {
+		Responses []json.RawMessage `json:"responses"`
+	}
+	if err := json.Unmarshal(body, &envelope); err != nil {
+		return nil, err
+	}
+	if len(envelope.Responses) != len(urls) {
+		log.Printf("Azure batch response count mismatch: status=%d requests=%d responses=%d body=%s", resp.StatusCode, len(urls), len(envelope.Responses), diagnosticText(string(body)))
+		return nil, nil
 	}
 	return body, nil
 }
