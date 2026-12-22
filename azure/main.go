@@ -318,6 +318,7 @@ func (c *Collector) batchCollectMetrics(ch chan<- prometheus.Metric, resources [
 		requests, waiting := followUp(refused, split)
 		var more []metricResult
 		more, refused = c.collectExtra(ch, requests, done)
+		ac.support.tookTurn(requests, refused)
 		results = append(append(results, waiting...), more...)
 	}
 
@@ -345,8 +346,11 @@ func followUp(refused []refusedRequest, split func(resourceMeta) []resourceMeta)
 		unclear = append(unclear, r.rm)
 	}
 	ac.loadDefinitions(unclear)
+	last := ""
 	for _, r := range refused {
-		if len(requests) < followUpLimit {
+		// A resource can have several refused requests, they share its turn.
+		if key := supportKey(r.rm); len(requests) < followUpLimit || key == last {
+			last = key
 			requests = append(requests, split(r.rm)...)
 		} else {
 			waiting = append(waiting, r.results...)
@@ -388,6 +392,7 @@ func (c *Collector) explain(ch chan<- prometheus.Metric, results []metricResult,
 			unexplained = append(unexplained, r.rm)
 		}
 	}
+	ac.support.sortByExpiry(unexplained)
 	ac.loadDefinitions(unexplained)
 
 	explained := make([]metricResult, 0, len(results))
@@ -411,8 +416,14 @@ func (c *Collector) explain(ch chan<- prometheus.Metric, results []metricResult,
 	}
 	more, _ := c.collectExtra(ch, coarse, done)
 	explained = append(explained, more...)
+	counted := map[string]bool{}
 	for _, r := range explained {
-		ac.support.answered(r)
+		// A metric that is configured more than once is still refused only once.
+		key := supportKey(r.rm) + "|" + verdictKey(r.rm, r.metric)
+		if !r.refused || !counted[key] {
+			ac.support.answered(r)
+		}
+		counted[key] = counted[key] || r.refused
 	}
 	return explained
 }

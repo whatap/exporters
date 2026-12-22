@@ -96,7 +96,7 @@ type resourceSupport struct {
 	definitions map[string]metricDefinition // by lower-case metric name, nil while unknown
 	expires     time.Time                   // when to read the definitions again
 	verdicts    map[string]verdict
-	turn        int // number of the last turn it had to be asked metric by metric
+	turn        int // number of the last turn in which its refused requests were followed up
 }
 
 // undefined tells whether the metric is missing from the known definitions.
@@ -228,10 +228,10 @@ func (s *metricSupport) plan(rm resourceMeta, metric string, justRefused bool) (
 }
 
 // sortByTurn puts refused requests in the order in which they are followed up.
-// Azure never accepts some groups as a whole. They have to be asked metric by
-// metric every time and must not keep the others waiting, so the resource whose
-// turn was longest ago comes first. Suspects come last, the others are more
-// likely to hold metrics that work.
+// Azure never accepts some groups as a whole. They have to be split every time
+// and must not keep the others waiting, so the resource whose turn was longest
+// ago comes first. Suspects come last, the others are more likely to hold
+// metrics that work.
 func (s *metricSupport) sortByTurn(refused []refusedRequest) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -241,11 +241,31 @@ func (s *metricSupport) sortByTurn(refused []refusedRequest) {
 	})
 }
 
-func (s *metricSupport) tookTurn(rm resourceMeta) {
+// tookTurn ends the turn of the resources asked. One that was refused again
+// keeps its place, its requests still have to be asked metric by metric.
+func (s *metricSupport) tookTurn(asked []resourceMeta, refused []refusedRequest) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.turns++
-	s.entry(rm).turn = s.turns
+	open := map[string]bool{}
+	for _, r := range refused {
+		open[supportKey(r.rm)] = true
+	}
+	for _, rm := range asked {
+		if !open[supportKey(rm)] {
+			s.turns++
+			s.entry(rm).turn = s.turns
+		}
+	}
+}
+
+// sortByExpiry puts the resources first whose definitions were never read or
+// are the oldest. Those that cannot be read must not use up the limit for ever.
+func (s *metricSupport) sortByExpiry(resources []resourceMeta) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	sort.SliceStable(resources, func(i, j int) bool {
+		return s.entry(resources[i]).expires.Before(s.entry(resources[j]).expires)
+	})
 }
 
 // forget drops resources that are no longer collected.
@@ -318,7 +338,6 @@ func (rm resourceMeta) single(metric, grain string) resourceMeta {
 
 // singles repeats a refused request with one metric at a time.
 func (ac *AzureClient) singles(rm resourceMeta) []resourceMeta {
-	ac.support.tookTurn(rm)
 	requests := make([]resourceMeta, 0, len(rm.metricNames))
 	for _, metric := range rm.metricNames {
 		requests = append(requests, rm.single(metric, rm.grain))

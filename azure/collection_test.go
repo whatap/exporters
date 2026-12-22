@@ -456,34 +456,113 @@ func TestDefinedMetricsAreCheckedFirst(t *testing.T) {
 	expect(t, "second collection", statusOf("gone1"), "unsupported not_in_metric_definitions")
 }
 
-// Azure may never accept some metrics together. They are asked one by one every
+// Azure may never accept some metrics together. They have to be split every
 // time, which must not keep the other resources waiting for ever.
 func TestEveryRefusedRequestGetsItsTurn(t *testing.T) {
 	limitFollowUps(t, 2)
-	azure := &azureRules{}
-	targets := azure.servers(5, "a", "b")
-	azure.respond = func(u *url.URL) (int, string) {
-		if strings.Contains(u.Query().Get("metricnames"), ",") {
-			return 400, `{"code":"BadRequest","message":"not together"}`
+	for _, tc := range []struct {
+		name  string
+		total []string // metrics that are collected with another aggregation
+		gone  string   // metric that is missing from the definitions
+	}{
+		{name: "asked one by one"},
+		{name: "two refused requests", total: []string{"c", "d"}},
+		{name: "accepted once split", gone: "b"},
+	} {
+		azure := &azureRules{}
+		targets := azure.servers(5, "a", "b")
+		series := []string{"a_count_average", "b_count_average"}
+		for _, name := range tc.total {
+			series = append(series, name+"_count_total")
 		}
-		return 0, ""
-	}
-	run := startAzure(t, azure, config.Config{Targets: targets})
-	seen := map[string]int{}
-	for scrape := 0; scrape < 10; scrape++ {
-		families := run.scrape()
-		expect(t, "one server at a time", collected(families, "a"), 1)
-		for _, f := range families {
-			if f.GetName() == "a_count_average" {
-				for _, l := range f.GetMetric()[0].GetLabel() {
-					if l.GetName() == "resource_name" {
-						seen[l.GetValue()]++
+		for i := range targets {
+			targets[i].Metrics = append(targets[i].Metrics, metricList("Total", tc.total...)...)
+			for _, name := range tc.total {
+				azure.metrics[targets[i].Resource][name] = azureMetric{}
+			}
+		}
+		azure.definitions = func(resource string) (int, string) {
+			listed := map[string]azureMetric{}
+			for name, m := range azure.metrics[resource] {
+				if name != tc.gone {
+					listed[name] = m
+				}
+			}
+			return 200, (&azureRules{metrics: map[string]map[string]azureMetric{resource: listed}}).definitionList(resource)
+		}
+		azure.respond = func(u *url.URL) (int, string) {
+			if strings.Contains(u.Query().Get("metricnames"), ",") {
+				return 400, `{"code":"BadRequest","message":"not together"}`
+			}
+			return 0, ""
+		}
+		run := startAzure(t, azure, config.Config{Targets: targets})
+		turns := map[string]int{}
+		for scrape := 0; scrape < 10; scrape++ {
+			for _, f := range run.scrape() {
+				for _, m := range f.GetMetric() {
+					for _, l := range m.GetLabel() {
+						if l.GetName() == "resource_name" {
+							turns[f.GetName()+" "+l.GetValue()]++
+						}
 					}
+				}
+			}
+			run.clock = run.clock.Add(time.Minute)
+		}
+		for i := range targets {
+			for _, name := range series {
+				if key := fmt.Sprintf("%s db%d", name, i); turns[key] < 2 {
+					t.Errorf("%s: %s collected %d times", tc.name, key, turns[key])
 				}
 			}
 		}
 	}
-	expect(t, "turns", seen, map[string]int{"db0": 2, "db1": 2, "db2": 2, "db3": 2, "db4": 2})
+}
+
+// Definitions that cannot be read must not keep the others from being read.
+func TestEveryDefinitionGetsItsTurn(t *testing.T) {
+	limitFollowUps(t, 2)
+	azure := &azureRules{}
+	targets := azure.servers(5, "hourly")
+	for _, target := range targets {
+		azure.metrics[target.Resource]["hourly"] = azureMetric{grains: []string{"PT1H"}}
+	}
+	azure.respond = func(u *url.URL) (int, string) {
+		if u.Query().Get("interval") == "" {
+			return 200, `{"value":[{"name":{"value":"hourly"},"unit":"Count","timeseries":[]}]}`
+		}
+		return 0, ""
+	}
+	azure.definitions = func(resource string) (int, string) {
+		if resource != targets[4].Resource {
+			return 403, `{"error":{"code":"AuthorizationFailed","message":"no access"}}`
+		}
+		return 0, ""
+	}
+	run := startAzure(t, azure, config.Config{Targets: targets})
+	for scrape, want := range []int{0, 0, 1, 1} {
+		expect(t, fmt.Sprintf("collection %d", scrape), collected(run.scrape(), "hourly"), want)
+		run.clock = run.clock.Add(3 * definitionErrorTTL)
+	}
+}
+
+// A metric can be configured more than once for a resource.
+func TestRepeatedMetricIsRefusedOnce(t *testing.T) {
+	azure := &azureRules{}
+	target := azure.servers(1, "cpu")[0]
+	refuse := true
+	azure.respond = func(*url.URL) (int, string) {
+		if refuse {
+			return 400, `{"code":"BadRequest","message":"Failed to find metric configuration"}`
+		}
+		return 0, ""
+	}
+	run := startAzure(t, azure, config.Config{Targets: []config.Target{target, target, target}})
+	run.scrape()
+	refuse = false
+	run.clock = run.clock.Add(time.Minute)
+	expect(t, "collected again at once", value(run.scrape(), "cpu_count_average"), "7")
 }
 
 // When Azure retires a metric, the definitions tell. Finding it does not take a
