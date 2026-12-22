@@ -12,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/RobustPerception/azure_metrics_exporter/config"
 )
@@ -89,16 +91,12 @@ type AzureMetricValueResponse struct {
 		Type string `json:"type"`
 		Unit string `json:"unit"`
 	} `json:"value"`
-	APIError struct {
-		Code    string `json:"code"`
-		Message string `json:"message"`
-	} `json:"error"`
 }
 
 type AzureBatchMetricResponse struct {
 	Responses []struct {
-		HttpStatusCode int                      `json:"httpStatusCode"`
-		Content        AzureMetricValueResponse `json:"content"`
+		HttpStatusCode int             `json:"httpStatusCode"`
+		Content        json.RawMessage `json:"content"`
 	} `json:"responses"`
 }
 
@@ -640,6 +638,129 @@ func resourceURLFrom(resource string, metricNamespace string, metricNames string
 	return url.String()
 }
 
+// Diagnostics are untrusted response data. Redact before truncating so that a
+// credential crossing the byte limit cannot leak its prefix.
+var diagnosticHeader = regexp.MustCompile(`(?im)(authorization|proxy-authorization|cookie|set-cookie|x-[a-z0-9-]+)\s*:\s*[^\r\n]*`)
+var diagnosticSecret = regexp.MustCompile(`(?i)(["']?(?:access[_-]?token|refresh[_-]?token|client[_-]?secret|password|api[_-]?key|sig|signature|token|secret)["']?\s*[:=]\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^&\s,;}]+)`)
+var diagnosticUserinfo = regexp.MustCompile(`(https?://)[^/\s@]+@`)
+
+func redactDiagnosticText(text string) string {
+	// Decode percent escapes before matching credentials in URLs or messages.
+	if decoded, err := url.PathUnescape(text); err == nil {
+		text = decoded
+	}
+	text = diagnosticHeader.ReplaceAllString(text, "$1: [REDACTED]")
+	text = diagnosticSecret.ReplaceAllString(text, "${1}[REDACTED]")
+	text = diagnosticUserinfo.ReplaceAllString(text, "${1}[REDACTED]@")
+	for _, secret := range []string{ac.accessToken, sc.C.Credentials.ClientSecret} {
+		if secret != "" {
+			text = strings.ReplaceAll(text, secret, "[REDACTED]")
+		}
+	}
+	return strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) || r == '\u2028' || r == '\u2029' {
+			return ' '
+		}
+		return r
+	}, text)
+}
+
+func sensitiveDiagnosticKey(key string) bool {
+	normalized := strings.ToLower(strings.NewReplacer("-", "", "_", "").Replace(key))
+	switch normalized {
+	case "headers", "authorization", "proxyauthorization", "cookie", "setcookie", "accesstoken", "refreshtoken", "clientsecret", "password", "apikey", "sig", "signature", "token", "secret":
+		return true
+	}
+	return strings.HasPrefix(strings.ToLower(key), "x-")
+}
+
+// Walk valid JSON in wire order, retaining whitespace and unaffected bytes.
+// Decoder offsets let us replace complete sensitive values (including headers)
+// without reordering the body or interpreting escaped quotes as delimiters.
+func redactDiagnosticJSON(text string) string {
+	decoder := json.NewDecoder(strings.NewReader(text))
+	decoder.UseNumber()
+	var out strings.Builder
+	var copied int64
+	replace := func(start, end int64, replacement string) {
+		out.WriteString(text[copied:start])
+		out.WriteString(replacement)
+		copied = end
+	}
+	var walk func()
+	walk = func() {
+		token, _ := decoder.Token() // The caller has already validated the JSON.
+		end := decoder.InputOffset()
+		switch value := token.(type) {
+		case string:
+			redacted := redactDiagnosticText(value)
+			if redacted != value {
+				// Locate the opening quote, accounting for escaped quotes.
+				start := end - 2
+				for start >= copied {
+					if text[start] == '"' {
+						backslashes := 0
+						for i := start - 1; i >= copied && text[i] == '\\'; i-- {
+							backslashes++
+						}
+						if backslashes%2 == 0 {
+							break
+						}
+					}
+					start--
+				}
+				encoded, _ := json.Marshal(redacted)
+				replace(start, end, string(encoded))
+			}
+		case json.Delim:
+			for decoder.More() {
+				if value == '{' {
+					key, _ := decoder.Token()
+					if sensitiveDiagnosticKey(key.(string)) {
+						start := decoder.InputOffset()
+						for text[start] == ':' || unicode.IsSpace(rune(text[start])) {
+							start++
+						}
+						var raw json.RawMessage
+						_ = decoder.Decode(&raw)
+						replace(start, decoder.InputOffset(), `"[REDACTED]"`)
+						continue
+					}
+				}
+				walk()
+			}
+			_, _ = decoder.Token()
+		}
+	}
+	walk()
+	out.WriteString(text[copied:])
+	return out.String()
+}
+
+func diagnosticText(text string) string {
+	if json.Valid([]byte(text)) {
+		text = redactDiagnosticJSON(text)
+	} else {
+		text = redactDiagnosticText(text)
+	}
+	text = strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) || r == '\u2028' || r == '\u2029' {
+			return ' '
+		}
+		return r
+	}, text)
+	const limit = 1000
+	if len(text) > limit {
+		text = text[:limit]
+		for !utf8.ValidString(text) {
+			text = text[:len(text)-1]
+		}
+	}
+	return text
+}
+
+// A nil body with no error means the rejected batch was logged and should be
+// skipped; transport/read/JSON errors retain their existing scrape semantics.
 func (ac *AzureClient) getBatchResponseBody(urls []string) ([]byte, error) {
 
 	rmBaseURL := sc.C.ResourceManagerURL
@@ -678,6 +799,20 @@ func (ac *AzureClient) getBatchResponseBody(urls []string) ([]byte, error) {
 	body, err := ioutil.ReadAll(resp.Body)
 	if err != nil {
 		return nil, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		log.Printf("Azure batch failed: status=%d requests=%d body=%s", resp.StatusCode, len(urls), diagnosticText(string(body)))
+		return nil, nil
+	}
+	var envelope struct {
+		Responses []json.RawMessage `json:"responses"`
+	}
+	if err := json.Unmarshal(body, &envelope); err != nil {
+		return nil, err
+	}
+	if len(envelope.Responses) != len(urls) {
+		log.Printf("Azure batch response count mismatch: status=%d requests=%d responses=%d body=%s", resp.StatusCode, len(urls), len(envelope.Responses), diagnosticText(string(body)))
+		return nil, nil
 	}
 	return body, nil
 }

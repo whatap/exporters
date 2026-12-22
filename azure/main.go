@@ -53,9 +53,32 @@ type resourceMeta struct {
 	resource        AzureResource
 }
 
-func (c *Collector) extractMetrics(ch chan<- prometheus.Metric, rm resourceMeta, httpStatusCode int, metricValueData AzureMetricValueResponse, publishedResources map[string]bool, publishedSeries map[string]bool) {
-	if httpStatusCode != 200 {
-		log.Printf("Received %d status for resource %s. %s", httpStatusCode, rm.resourceURL, metricValueData.APIError.Message)
+func (c *Collector) extractMetrics(ch chan<- prometheus.Metric, rm resourceMeta, httpStatusCode int, content json.RawMessage, publishedResources map[string]bool, publishedSeries map[string]bool) {
+	if httpStatusCode != http.StatusOK {
+		type apiError struct {
+			Code    string `json:"code"`
+			Message string `json:"message"`
+		}
+		var detail struct {
+			apiError
+			Error apiError `json:"error"`
+		}
+		_ = json.Unmarshal(content, &detail)
+		if detail.Code == "" {
+			detail.Code = detail.Error.Code
+		}
+		if detail.Message == "" {
+			detail.Message = detail.Error.Message
+		}
+		if detail.Code == "" && detail.Message == "" {
+			detail.Message = string(content)
+		}
+		log.Printf("Received %d status for resource %s metrics=%s aggregations=%s code=%s message=%s URL=%s", httpStatusCode, diagnosticText(rm.resourceID), diagnosticText(rm.metrics), diagnosticText(strings.Join(rm.aggregations, ",")), diagnosticText(detail.Code), diagnosticText(detail.Message), diagnosticText(rm.resourceURL))
+		return
+	}
+	var metricValueData AzureMetricValueResponse
+	if err := json.Unmarshal(content, &metricValueData); err != nil {
+		ch <- prometheus.NewInvalidMetric(azureErrorDesc, err)
 		return
 	}
 
@@ -163,6 +186,9 @@ func (c *Collector) batchCollectMetrics(ch chan<- prometheus.Metric, resources [
 			return
 		}
 
+		if batchBody == nil {
+			continue
+		}
 		var batchData AzureBatchMetricResponse
 		err = json.Unmarshal(batchBody, &batchData)
 		if err != nil {
@@ -177,7 +203,7 @@ func (c *Collector) batchCollectMetrics(ch chan<- prometheus.Metric, resources [
 }
 
 func (c *Collector) batchLookupResources(resources []resourceMeta) ([]resourceMeta, error) {
-	var updatedResources = resources
+	var updatedResources []resourceMeta
 	// collect resource info in batches
 	for i := 0; i < len(resources); i += batchSize {
 		j := i + batchSize
@@ -210,6 +236,9 @@ func (c *Collector) batchLookupResources(resources []resourceMeta) ([]resourceMe
 			return nil, err
 		}
 
+		if batchBody == nil {
+			continue
+		}
 		var batchData AzureBatchLookupResponse
 		err = json.Unmarshal(batchBody, &batchData)
 		if err != nil {
@@ -217,8 +246,10 @@ func (c *Collector) batchLookupResources(resources []resourceMeta) ([]resourceMe
 		}
 
 		for k, resp := range batchData.Responses {
-			updatedResources[i+k].resource = resp.Content
-			updatedResources[i+k].resource.Subscription = sc.C.Credentials.SubscriptionID
+			rm := resources[i+k]
+			rm.resource = resp.Content
+			rm.resource.Subscription = sc.C.Credentials.SubscriptionID
+			updatedResources = append(updatedResources, rm)
 		}
 	}
 	return updatedResources, nil
