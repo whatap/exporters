@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -195,10 +196,17 @@ func (m *APIVersionMap) findBy(resourceType string) string {
 // AzureClient represents our client to talk to the Azure api
 type AzureClient struct {
 	client               *http.Client
+	tokenMu              sync.RWMutex // guards the token and its expiry
 	accessToken          string
 	accessTokenExpiresOn time.Time
 	APIVersions          APIVersionMap
 	support              *metricSupport
+}
+
+func (ac *AzureClient) token() string {
+	ac.tokenMu.RLock()
+	defer ac.tokenMu.RUnlock()
+	return ac.accessToken
 }
 
 // NewAzureClient returns an Azure client to talk the Azure API
@@ -217,9 +225,9 @@ func (ac *AzureClient) getAccessToken() error {
 	if len(sc.C.Credentials.ClientID) == 0 {
 		log.Printf("Using managed identity")
 		target := fmt.Sprintf("http://169.254.169.254/metadata/identity/oauth2/token?resource=%s&api-version=2018-02-01", sc.C.ResourceManagerURL)
-		req, err := http.NewRequest("GET", target, nil)
-		if err != nil {
-			return fmt.Errorf("Error getting token against Azure MSI endpoint: %v", err)
+		req, reqErr := http.NewRequest("GET", target, nil)
+		if reqErr != nil {
+			return fmt.Errorf("Error getting token against Azure MSI endpoint: %v", reqErr)
 		}
 		req.Header.Add("Metadata", "true")
 		resp, err = ac.client.Do(req)
@@ -251,12 +259,14 @@ func (ac *AzureClient) getAccessToken() error {
 	if err != nil {
 		return fmt.Errorf("Error unmarshalling response body: %v", err)
 	}
-	ac.accessToken = data["access_token"].(string)
+	accessToken := data["access_token"].(string)
 	expiresOn, err := strconv.ParseInt(data["expires_on"].(string), 10, 64)
 	if err != nil {
 		return fmt.Errorf("Error ParseInt of expires_on failed: %v", err)
 	}
-	ac.accessTokenExpiresOn = time.Unix(expiresOn, 0).UTC()
+	ac.tokenMu.Lock()
+	defer ac.tokenMu.Unlock()
+	ac.accessToken, ac.accessTokenExpiresOn = accessToken, time.Unix(expiresOn, 0).UTC()
 
 	return nil
 }
@@ -339,7 +349,7 @@ func (ac *AzureClient) getAzureMetricDefinitionResponse(resource string, metricN
 	if err != nil {
 		return nil, fmt.Errorf("Error creating HTTP request: %v", err)
 	}
-	req.Header.Set("Authorization", "Bearer "+ac.accessToken)
+	req.Header.Set("Authorization", "Bearer "+ac.token())
 	resp, err := ac.client.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("Error: %v", err)
@@ -371,7 +381,7 @@ func (ac *AzureClient) getMetricNamespaceCollectionResponse(resource string) (*M
 	if err != nil {
 		return nil, fmt.Errorf("Error creating HTTP request: %v", err)
 	}
-	req.Header.Set("Authorization", "Bearer "+ac.accessToken)
+	req.Header.Set("Authorization", "Bearer "+ac.token())
 	resp, err := ac.client.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("Error: %v", err)
@@ -514,7 +524,7 @@ func getAzureMonitorResponse(azureManagementEndpoint string) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("Error creating HTTP request: %v", err)
 	}
-	req.Header.Set("Authorization", "Bearer "+ac.accessToken)
+	req.Header.Set("Authorization", "Bearer "+ac.token())
 	resp, err := ac.client.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("Error: %v", err)
@@ -579,7 +589,9 @@ func (ac *AzureClient) filterResources(resources []AzureResource, resourceGroup 
 
 func (ac *AzureClient) refreshAccessToken() error {
 	now := time.Now().UTC()
+	ac.tokenMu.RLock()
 	refreshAt := ac.accessTokenExpiresOn.Add(-10 * time.Minute)
+	ac.tokenMu.RUnlock()
 
 	if now.After(refreshAt) {
 		err := ac.getAccessToken()
@@ -667,7 +679,7 @@ func redactDiagnosticText(text string) string {
 	text = diagnosticHeader.ReplaceAllString(text, "$1: [REDACTED]")
 	text = diagnosticSecret.ReplaceAllString(text, "${1}[REDACTED]")
 	text = diagnosticUserinfo.ReplaceAllString(text, "${1}[REDACTED]@")
-	for _, secret := range []string{ac.accessToken, sc.C.Credentials.ClientSecret} {
+	for _, secret := range []string{ac.token(), sc.C.Credentials.ClientSecret} {
 		if secret != "" {
 			text = strings.ReplaceAll(text, secret, "[REDACTED]")
 		}
@@ -803,7 +815,7 @@ func (ac *AzureClient) getBatchResponseBody(urls []string) ([]byte, error) {
 		return nil, fmt.Errorf("Error creating HTTP request: %v", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+ac.accessToken)
+	req.Header.Set("Authorization", "Bearer "+ac.token())
 
 	resp, err := ac.client.Do(req)
 	if err != nil {

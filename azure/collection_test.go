@@ -493,6 +493,47 @@ func TestStatusAndConfigPages(t *testing.T) {
 	}
 }
 
+type roundTripper func(*http.Request) (*http.Response, error)
+
+func (f roundTripper) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestManagedIdentityFailureIsAnError(t *testing.T) {
+	startAzure(t, &azureRules{}, config.Config{})
+	sc.C.Credentials.ClientID = ""
+	ac.client = &http.Client{Transport: roundTripper(func(*http.Request) (*http.Response, error) { return nil, fmt.Errorf("no route to host") })}
+	if err := ac.getAccessToken(); err == nil || !strings.Contains(err.Error(), "no route to host") {
+		t.Errorf("err = %v", err)
+	}
+}
+
+// Two agents may scrape the exporter while its token is about to expire.
+func TestScrapesAtTheSameTime(t *testing.T) {
+	azure := &azureRules{metrics: map[string]map[string]azureMetric{pgServer: {"cpu": {}, "cap": {grains: []string{"PT1H"}}}}}
+	startAzure(t, azure, config.Config{CollectionStatus: "detail", Targets: []config.Target{{Resource: pgServer, Metrics: metricList("Average", "cpu", "cap", "gone")}}})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, `{"access_token":"t","expires_on":"%d"}`, time.Now().Add(9*time.Minute).Unix())
+	}))
+	defer srv.Close()
+	sc.C.ActiveDirectoryAuthorityURL = srv.URL
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for k := 0; k < 10; k++ {
+				w := httptest.NewRecorder()
+				handler(w, httptest.NewRequest("GET", "/metrics", nil))
+				if !strings.Contains(w.Body.String(), "cpu_count_average{") || !strings.Contains(w.Body.String(), "cap_count_average{") {
+					t.Errorf("HTTP %d: %s", w.Code, w.Body.String())
+				}
+				statusHandler(httptest.NewRecorder(), httptest.NewRequest("GET", "/status", nil))
+				configHandler(httptest.NewRecorder(), httptest.NewRequest("GET", "/config", nil))
+			}
+		}()
+	}
+	wg.Wait()
+}
+
 func TestCoarseGrain(t *testing.T) {
 	for grains, want := range map[string]string{
 		"": "", "PT1M PT5M PT1H": "", "PT1H PT1M": "", "P1D PT1H PT6H": "PT1H", "PT5M PT1H": "PT5M", "pt1h": "PT1H", "PT7M": "",
