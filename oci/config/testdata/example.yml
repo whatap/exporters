@@ -1,0 +1,39 @@
+# Example configuration for the OCI Monitoring exporter.
+# Every OCID below is a placeholder. Keep this file writable by its owner only.
+
+# Address the exporter listens on. Loopback is the default.
+listen_address: 127.0.0.1:9108
+
+# API signing key of a user that may "read metrics" in the compartments below.
+auth:
+  tenancy_ocid: ocid1.tenancy.oc1..exampleuniqueid
+  user_ocid: ocid1.user.oc1..exampleuniqueid
+  fingerprint: "12:34:56:78:90:ab:cd:ef:12:34:56:78:90:ab:cd:ef"
+  # Absolute path of the PEM private key (no passphrase).
+  private_key_file: /etc/oci_metrics_exporter/oci_api_key.pem
+
+collection:
+  interval: 5m                  # 1m, 5m or 1h: poll period and query interval
+  delay: 3m                     # wait for OCI to finish a window, 0 to 30m
+  timeout: 2m                   # limit for one collection round, 10s to 10m
+  max_requests_per_second: 5    # greater than 0, at most 10
+
+targets:
+  # Compute instances of one compartment in one region.
+  - regions: [ap-seoul-1]
+    compartment_ocid: ocid1.compartment.oc1..exampleuniqueid
+    compartment_in_subtree: false   # true is allowed only with a tenancy OCID
+    namespace: oci_computeagent
+    resource_group: ""              # optional
+    metrics:
+      - name: CpuUtilization
+        statistics: [mean, max]
+      - name: MemoryUtilization     # statistics default to [mean]
+
+  # Load balancers of the same compartment in two regions.
+  - regions: [ap-seoul-1, ap-chuncheon-1]
+    compartment_ocid: ocid1.compartment.oc1..exampleuniqueid
+    namespace: oci_lbaas
+    metrics:
+      - name: HttpRequests
+        statistics: [sum]
