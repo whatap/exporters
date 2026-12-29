@@ -185,10 +185,14 @@ func (c *NCloudCollector) collectNamespace(ch chan<- prometheus.Metric, ns confi
 		}
 
 		for i, result := range results {
-			if i >= len(metas) {
-				break
+			at := matchQuery(batch, i, result)
+			if at < 0 {
+				slog.Warn("answer matches no single query, skipping",
+					"namespace", ns.Name, "metric", result.MetricName)
+				errors++
+				continue
 			}
-			meta := metas[i]
+			meta := metas[at]
 
 			val, ok := ExtractLatestDatapoint(result.Dps)
 			if !ok {
@@ -269,6 +273,44 @@ func (c *NCloudCollector) collectNamespace(ch chan<- prometheus.Metric, ns confi
 	return errors
 }
 
+// matchQuery returns the index of the query in batch that item answers, or -1.
+// Answers normally come back in request order, so pos is tried first. When NCP
+// leaves one out, the rest shift, and pairing by position alone would export
+// values under the wrong resource.
+func matchQuery(batch []ncloud.MetricInfo, pos int, item ncloud.MetricListResponseItem) int {
+	if pos < len(batch) && answers(batch[pos], item) {
+		return pos
+	}
+	found := -1
+	for i, q := range batch {
+		if !answers(q, item) {
+			continue
+		}
+		if found >= 0 {
+			return -1
+		}
+		found = i
+	}
+	return found
+}
+
+// answers reports whether nothing in item contradicts q. Fields the API left out
+// of the answer are not compared.
+func answers(q ncloud.MetricInfo, item ncloud.MetricListResponseItem) bool {
+	if item.MetricName != "" && item.MetricName != q.MetricName {
+		return false
+	}
+	if item.Aggregation != "" && !strings.EqualFold(item.Aggregation, q.Aggregation) {
+		return false
+	}
+	for k, want := range q.Dimensions {
+		if got, ok := item.Dimensions[k]; ok && got != want {
+			return false
+		}
+	}
+	return true
+}
+
 // selectedMetric pairs a Cloud Insight metric definition with the aggregations
 // that should actually be queried for it.
 type selectedMetric struct {
@@ -286,8 +328,16 @@ type selectedMetric struct {
 func (c *NCloudCollector) selectMetrics(ns config.NamespaceConfig, interval string, defs []ncloud.Metric) []selectedMetric {
 	selected := make([]selectedMetric, 0, len(defs))
 	matchedEntries := make(map[int]bool, len(ns.Metrics))
+	seen := make(map[string]bool, len(defs))
 
 	for _, def := range defs {
+		// SearchMetricList repeats a metric for every fixed dimension value (one
+		// per mount point or load balancer listener). Queries carry the resource
+		// ID only, so a repeat would ask for and export the same series again.
+		if seen[def.MetricName] {
+			continue
+		}
+		seen[def.MetricName] = true
 		wanted, entryIdx, ok := ns.SelectMetric(def.MetricName)
 		if !ok {
 			continue
