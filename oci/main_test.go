@@ -85,7 +85,9 @@ func TestServeRefreshesAndStopsOnCancel(t *testing.T) {
 	f.fail.Store(true)
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	go func() { done <- serve(ctx, ln, f, 20*time.Millisecond, time.Second, logger) }()
+	go func() {
+		done <- serve(ctx, ln, f, schedule{interval: 20 * time.Millisecond, timeout: time.Second}, logger)
+	}()
 
 	base := "http://" + ln.Addr().String()
 	body := get(t, base+"/metrics")
@@ -119,7 +121,7 @@ func TestRefreshLoopAppliesTimeout(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		refreshLoop(ctx, f, 10*time.Millisecond, 30*time.Millisecond, log.New(io.Discard, "", 0))
+		refreshLoop(ctx, f, schedule{interval: 10 * time.Millisecond, timeout: 30 * time.Millisecond}, log.New(io.Discard, "", 0))
 	}()
 	// Every round blocks until its own timeout, so more than one call proves
 	// that the per-round deadline ends a stuck round.
@@ -132,6 +134,94 @@ func TestRefreshLoopAppliesTimeout(t *testing.T) {
 	}
 }
 
+// The start time of the process must not decide how old a published point is:
+// every later round begins just after the moment its window can move on.
+func TestNextRefreshFollowsTheClock(t *testing.T) {
+	at := func(s string) time.Time {
+		v, err := time.Parse(time.RFC3339Nano, "2026-12-29T"+s+"Z")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return v
+	}
+	five := schedule{interval: 5 * time.Minute, delay: 3 * time.Minute}
+	for _, c := range []struct {
+		name string
+		s    schedule
+		now  string
+		want string
+	}{
+		{"middle of a round", five, "01:10:26", "01:13:03"},
+		{"just before the window moves", five, "01:12:59.9", "01:13:03"},
+		{"at the moment the window moves", five, "01:13:00", "01:18:03"},
+		{"inside the margin", five, "01:13:01", "01:18:03"},
+		{"right after a round began", five, "01:13:03", "01:18:03"},
+		{"a round that ran past the next start", five, "01:18:40", "01:23:03"},
+		{"delay longer than the interval", schedule{interval: 5 * time.Minute, delay: 12 * time.Minute}, "01:10:00", "01:12:03"},
+		{"no delay", schedule{interval: 5 * time.Minute}, "01:10:26", "01:15:03"},
+		{"one minute", schedule{interval: time.Minute, delay: 3 * time.Minute}, "01:10:26", "01:11:00.6"},
+		{"one hour", schedule{interval: time.Hour, delay: 3 * time.Minute}, "01:10:26", "02:03:36"},
+	} {
+		if got := c.s.next(at(c.now)); !got.Equal(at(c.want)) {
+			t.Errorf("%s: next(%s) = %s, want %s", c.name, c.now, got.Format("15:04:05.999"), c.want)
+		}
+	}
+}
+
+func TestScheduleTakesEverySettingFromTheConfig(t *testing.T) {
+	got := scheduleOf(&config.Config{Interval: 5 * time.Minute, Delay: 3 * time.Minute, Timeout: 2 * time.Minute})
+	if want := (schedule{interval: 5 * time.Minute, delay: 3 * time.Minute, timeout: 2 * time.Minute}); got != want {
+		t.Fatalf("schedule %+v, want %+v", got, want)
+	}
+}
+
+func TestRefreshLoopStartsRoundsOnTheClock(t *testing.T) {
+	s := schedule{interval: 200 * time.Millisecond, delay: 70 * time.Millisecond, timeout: time.Second}
+	f := &timedRefresher{}
+	// Start three quarters into an interval, where a free-running ticker would stay.
+	for into(time.Now(), s) < s.interval*3/4 {
+		time.Sleep(time.Millisecond)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		refreshLoop(ctx, f, s, log.New(io.Discard, "", 0))
+	}()
+	waitFor(t, func() bool { return len(f.times()) >= 5 })
+	cancel()
+	<-done
+	for i, at := range f.times()[1:5] { // the first round runs at once
+		if late := into(at, s); late > s.interval/2 {
+			t.Errorf("round %d began %s after the window moved", i+2, late)
+		}
+	}
+}
+
+// into returns how long ago the query window last moved.
+func into(at time.Time, s schedule) time.Duration {
+	return time.Duration(at.Add(-s.delay).UnixNano() % int64(s.interval))
+}
+
+type timedRefresher struct {
+	fakeRefresher
+	mu sync.Mutex
+	at []time.Time
+}
+
+func (f *timedRefresher) Refresh(context.Context) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.at = append(f.at, time.Now())
+	return nil
+}
+
+func (f *timedRefresher) times() []time.Time {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]time.Time(nil), f.at...)
+}
+
 func TestServeReturnsListenerError(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -140,7 +230,7 @@ func TestServeReturnsListenerError(t *testing.T) {
 	_ = ln.Close() // Serve fails at once on a closed listener
 	done := make(chan error, 1)
 	go func() {
-		done <- serve(context.Background(), ln, &fakeRefresher{}, time.Hour, time.Second, log.New(io.Discard, "", 0))
+		done <- serve(context.Background(), ln, &fakeRefresher{}, schedule{interval: time.Hour, timeout: time.Second}, log.New(io.Discard, "", 0))
 	}()
 	select {
 	case err := <-done:

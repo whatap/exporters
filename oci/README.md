@@ -1,6 +1,8 @@
 # OCI Monitoring exporter
 
-This standalone exporter reads Oracle Cloud Infrastructure (OCI) Monitoring metrics and serves Prometheus text on `127.0.0.1:9108/metrics`. WhaTap OpenAgent or another Prometheus-compatible scraper can read that endpoint. It does not install an agent, change alarms, or push data. This is a source release candidate, not a hosted service.
+This standalone exporter reads Oracle Cloud Infrastructure (OCI) Monitoring metrics and serves Prometheus text on `127.0.0.1:9108/metrics`. WhaTap OpenAgent or another Prometheus-compatible scraper can read that endpoint. It does not install an agent, change alarms, or push data.
+
+Linux binaries are published at `https://repo.whatap.io/exporter/oci_metrics_exporter/<version>/{amd64,arm64}/oci_metrics_exporter`.
 
 ## Build and check
 
@@ -60,7 +62,7 @@ curl -fsS http://127.0.0.1:9108/healthz
 curl -fsS http://127.0.0.1:9108/metrics
 ```
 
-`/healthz` is process liveness only. The exporter refreshes once at startup and then on its interval. Scrapes return the cached snapshot without making OCI calls. Check all of these conditions before relying on a dashboard or alert:
+`/healthz` is process liveness only. The exporter refreshes once at startup. Later rounds follow the clock: with the default 5-minute interval and 3-minute delay they begin at minutes 3, 8, 13 and so on, a few seconds after the query window moves. Scrapes return the cached snapshot without making OCI calls. Scrape at the collection interval. A shorter scrape interval reads the same points again. Check all of these conditions before relying on a dashboard or alert:
 
 - `oci_exporter_last_refresh_success` is 1 and `oci_exporter_last_refresh_timestamp_seconds` is recent. A job returning no streams is not an API error, so check the expected resource labels and `oci_exporter_streams` too.
 - `oci_exporter_job_error` is 0. Jobs sharing the same region, namespace, metric and statistic share the error gauge: one failure sets it to 1. Logs identify jobs by position, not resource IDs.

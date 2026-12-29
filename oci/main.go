@@ -142,7 +142,7 @@ func run(ctx context.Context, o options, out io.Writer, logger *log.Logger) erro
 		return fmt.Errorf("listen: %w", err)
 	}
 	logger.Printf("%s: listening on %s, %d queries every %s", versionLine(), ln.Addr(), len(jobs), cfg.Interval)
-	return serve(ctx, ln, col, cfg.Interval, cfg.Timeout, logger)
+	return serve(ctx, ln, col, scheduleOf(cfg), logger)
 }
 
 // refresher is the part of the collector the serving loop needs.
@@ -151,9 +151,31 @@ type refresher interface {
 	ServeHTTP(w http.ResponseWriter, r *http.Request)
 }
 
+// schedule says when rounds begin and how long one may take.
+type schedule struct {
+	interval time.Duration
+	delay    time.Duration
+	timeout  time.Duration
+}
+
+func scheduleOf(cfg *config.Config) schedule {
+	return schedule{interval: cfg.Interval, delay: cfg.Delay, timeout: cfg.Timeout}
+}
+
+// next returns the start of the first round after now. The collector reads up
+// to the last interval boundary at or before now-delay, so a new point can
+// appear only when that boundary moves. Rounds begin shortly after it does,
+// whenever the process was started: a round on a free-running ticker would
+// publish every point up to one interval later. The margin of 1% of the
+// interval keeps a small clock step from reading the previous window again.
+func (s schedule) next(now time.Time) time.Time {
+	boundary := now.Add(-s.delay).UnixNano()/int64(s.interval) + 1
+	return time.Unix(0, boundary*int64(s.interval)).Add(s.delay + s.interval/100)
+}
+
 // serve answers /metrics from the collector snapshot and refreshes the
-// snapshot once at start and then every interval until ctx is done.
-func serve(ctx context.Context, ln net.Listener, col refresher, interval, timeout time.Duration, logger *log.Logger) error {
+// snapshot once at start and then on the schedule until ctx is done.
+func serve(ctx context.Context, ln net.Listener, col refresher, s schedule, logger *log.Logger) error {
 	mux := http.NewServeMux()
 	mux.Handle("/metrics", col)
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
@@ -172,7 +194,7 @@ func serve(ctx context.Context, ln net.Listener, col refresher, interval, timeou
 	loopDone := make(chan struct{})
 	go func() {
 		defer close(loopDone)
-		refreshLoop(loopCtx, col, interval, timeout, logger)
+		refreshLoop(loopCtx, col, s, logger)
 	}()
 
 	serveErr := make(chan error, 1)
@@ -194,11 +216,9 @@ func serve(ctx context.Context, ln net.Listener, col refresher, interval, timeou
 	return err
 }
 
-func refreshLoop(ctx context.Context, col refresher, interval, timeout time.Duration, logger *log.Logger) {
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
+func refreshLoop(ctx context.Context, col refresher, s schedule, logger *log.Logger) {
 	for {
-		rctx, cancel := context.WithTimeout(ctx, timeout)
+		rctx, cancel := context.WithTimeout(ctx, s.timeout)
 		started := time.Now()
 		err := col.Refresh(rctx)
 		cancel()
@@ -211,10 +231,12 @@ func refreshLoop(ctx context.Context, col refresher, interval, timeout time.Dura
 		} else {
 			logger.Printf("refresh ok in %s", time.Since(started).Round(time.Millisecond))
 		}
+		wait := time.NewTimer(time.Until(s.next(time.Now())))
 		select {
 		case <-ctx.Done():
+			wait.Stop()
 			return
-		case <-ticker.C:
+		case <-wait.C:
 		}
 	}
 }
