@@ -35,7 +35,7 @@ go build -trimpath -o oci_metrics_exporter .
 
 Each `targets` item selects a namespace, one compartment, one or more regions, and one or more metrics. For the root tenancy only, `compartment_in_subtree: true` includes child compartments. Set `resource_group` to narrow a query to a named resource group. Avoid targets that overlap. A job is one region, target, metric and statistic. Duplicate jobs are rejected. The limit is 2,000 jobs per configuration, not a guarantee that all will finish within the timeout.
 
-The example uses `oci_lbaas` and queries three metric names with five statistics per round. For instance, `httpResponses5xx[5m].sum()` is sent with resolution `5m`, with no `grouping()` across backend sets. An example output series is:
+The example uses `oci_lbaas` and queries three metric names with five statistics per round. For instance, `HttpResponses5xx[5m].sum()` is sent with resolution `5m`, with no `grouping()` across backend sets. An example output series is:
 
 ```text
 oci_lbaas_http_responses5xx_sum{region="ap-seoul-1",compartment_id="ocid1.compartment.oc1..exampleuniqueid",backend_set_name="example",lb_name="demo"} 7 1735689900000

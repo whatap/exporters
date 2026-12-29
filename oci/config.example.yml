@@ -16,9 +16,9 @@ targets:
     namespace: oci_lbaas
     # Run -list.metrics first. Copy the exact names reported in your region.
     metrics:
-      - name: unhealthyBackendServers
+      - name: UnHealthyBackendServers
         statistics: [mean]
-      - name: httpResponses4xx
+      - name: HttpResponses4xx
         statistics: [sum, max]
-      - name: httpResponses5xx
+      - name: HttpResponses5xx
         statistics: [sum, max]
