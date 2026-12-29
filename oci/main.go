@@ -174,11 +174,21 @@ func scheduleOf(cfg *config.Config) schedule {
 // collector reads up to the last interval boundary at or before now-delay, so
 // a new point can appear only when that boundary moves. Rounds begin shortly
 // after it does, whenever the process was started: a round on a free-running
-// ticker would publish every point up to one interval later. The margin of 1% of the
-// interval keeps a small clock step from reading the previous window again.
+// ticker would publish every point up to one interval later. The margin of 1%
+// of the interval keeps a small clock step from reading the previous window
+// again.
 func (s schedule) next(now time.Time) time.Time {
 	boundary := now.Add(-s.delay).UnixNano()/int64(s.interval) + 1
 	return time.Unix(0, boundary*int64(s.interval)).Add(s.delay + s.interval/100)
+}
+
+// wait returns how long to wait after a round that began at started and took
+// elapsed. When the window moved during the round, the result is not positive
+// and the next round begins at once. The end of the round is a duration, not a
+// second reading of the wall clock: a clock set back by an hour while the round
+// ran would otherwise stop collection for an hour.
+func (s schedule) wait(started time.Time, elapsed time.Duration) time.Duration {
+	return s.next(started).Sub(started) - elapsed
 }
 
 // serve answers /metrics from the collector snapshot and refreshes the
@@ -239,9 +249,7 @@ func refreshLoop(ctx context.Context, col refresher, s schedule, logger *log.Log
 		} else {
 			logger.Printf("refresh ok in %s", time.Since(started).Round(time.Millisecond))
 		}
-		// Counted from the start of the round: when the window moved while it
-		// ran, the next round begins at once.
-		wait := time.NewTimer(time.Until(s.next(started)))
+		wait := time.NewTimer(s.wait(started, time.Since(started)))
 		select {
 		case <-ctx.Done():
 			wait.Stop()

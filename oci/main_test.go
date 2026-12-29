@@ -168,6 +168,28 @@ func TestNextRefreshFollowsTheClock(t *testing.T) {
 	}
 }
 
+// started may lie far from the current wall clock when the clock was set during
+// the round. The wait must depend on the round alone.
+func TestWaitIgnoresAClockSetDuringTheRound(t *testing.T) {
+	s := schedule{interval: 5 * time.Minute, delay: 3 * time.Minute, timeout: time.Minute}
+	base := time.Date(2026, 12, 29, 1, 11, 14, 0, time.UTC) // 1m49s before 01:13:03
+	for _, clock := range []time.Duration{0, time.Hour, 9 * time.Hour, -time.Hour} {
+		started := base.Add(clock)
+		if got, want := s.wait(started, 3*time.Second), time.Minute+46*time.Second; got != want {
+			t.Errorf("clock %s: wait %s, want %s", clock, got, want)
+		}
+	}
+	for sec := 0; sec < 600; sec++ {
+		started := base.Add(time.Duration(sec) * time.Second)
+		if got := s.wait(started, 0); got <= 0 || got > s.interval+s.interval/100 {
+			t.Fatalf("round begun at %s: wait %s", started.Format("15:04:05"), got)
+		}
+	}
+	if got := s.wait(time.Date(2026, 12, 29, 1, 12, 58, 0, time.UTC), 7*time.Second); got > 0 {
+		t.Errorf("window moved during the round: wait %s, want none", got)
+	}
+}
+
 func TestScheduleTakesEverySettingFromTheConfig(t *testing.T) {
 	got := scheduleOf(&config.Config{Interval: 5 * time.Minute, Delay: 3 * time.Minute, Timeout: 2 * time.Minute})
 	if want := (schedule{interval: 5 * time.Minute, delay: 3 * time.Minute, timeout: 2 * time.Minute}); got != want {

@@ -66,8 +66,10 @@ curl -fsS http://127.0.0.1:9108/metrics
 
 Every round replaces the whole snapshot, and a snapshot holds only the newest point of each stream. A point that was not scraped before the next round is lost, and no `oci_exporter_*` metric shows it. A round takes up to `collection.timeout`, so a snapshot stays up for at least `collection.interval` minus `collection.timeout`. Choose the scrape interval by what the receiving side does with a point it already has:
 
-- Prometheus ignores it. Scrape at that minimum or more often: every 3 minutes or less with the defaults.
-- WhaTap stores every read, so a repeated point counts again in `sum_over_time`, `avg_over_time` and `count_over_time`. Scrape at exactly `collection.interval`, and start the agent so that it reads halfway between two rounds. With the defaults a round ends between minutes 3 and 5 and the next begins at minute 8, so read at about minute 6:30. OpenAgent first reads one scrape interval after it starts and then keeps that offset. Check the offset again after a restart or a change of its scrape configuration.
+- Prometheus ignores it. Scrape at that minimum or more often: every 3 minutes or less with the defaults. A point is already more than 8 minutes old when it is published, outside the default 5-minute lookback, so query with `offset` or a range such as `last_over_time(...[15m])`.
+- WhaTap stores every read, so a repeated point counts again in `sum_over_time`, `avg_over_time` and `count_over_time`. Scrape at exactly `collection.interval`, and start the agent so that it reads halfway between two rounds. With the defaults a round ends between minutes 3 and 5 and the next begins at minute 8, so read at about minute 6:30. OpenAgent first reads one scrape interval after it has started and connected to WhaTap, and then keeps that offset. Check the offset again after a restart or a change of its scrape configuration.
+
+The timing above assumes that OCI has the newest point when the round runs. If a stream has none yet, its previous point is published again and the late one is never published: WhaTap then holds one point twice and misses the other. Compare the sample timestamps within one scrape. If some streams regularly lag behind the others, raise `collection.delay`.
 
 Check all of these conditions before relying on a dashboard or alert:
 

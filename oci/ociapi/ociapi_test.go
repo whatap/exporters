@@ -960,6 +960,9 @@ func TestTransportErrorDoesNotLeakURL(t *testing.T) {
 		t.Errorf("transport failure must not be an HTTP *Error: %v", err)
 	}
 	assertNoLeak(t, err)
+	if !strings.Contains(err.Error(), "refused") { // -list.metrics is how an operator finds the cause
+		t.Errorf("the cause is gone: %v", err)
+	}
 	if len(clock.recorded()) != 0 {
 		t.Errorf("transport errors are not retried, sleeps = %v", clock.recorded())
 	}
