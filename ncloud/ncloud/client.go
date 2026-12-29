@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"sync"
 	"time"
 )
 
@@ -14,6 +15,10 @@ const (
 	httpStatusThrottleLimited = 410
 	maxRetries                = 3
 	initialBackoff            = 5 * time.Second
+
+	// Requests of one client start at least this far apart. A scrape of 36
+	// servers sends 45 requests; sent back to back, NCP refuses some with 429.
+	requestSpacing = 150 * time.Millisecond
 )
 
 // Client is an authenticated HTTP client for NCloud APIs.
@@ -21,6 +26,27 @@ type Client struct {
 	AccessKey  string
 	SecretKey  string
 	HTTPClient *http.Client
+	Backoff    time.Duration // wait before the first retry, doubled after each
+
+	mu   sync.Mutex
+	next time.Time // earliest start of the next request
+}
+
+// pace waits until the next request may start.
+func (c *Client) pace() {
+	c.mu.Lock()
+	now := time.Now()
+	at := c.next
+	if at.Before(now) {
+		at = now
+	}
+	c.next = at.Add(requestSpacing)
+	c.mu.Unlock()
+	time.Sleep(at.Sub(now))
+}
+
+func throttled(status int) bool {
+	return status == httpStatusThrottleLimited || status == http.StatusTooManyRequests
 }
 
 // NewClient creates a new NCloud API client.
@@ -28,6 +54,7 @@ func NewClient(accessKey, secretKey string) *Client {
 	return &Client{
 		AccessKey: accessKey,
 		SecretKey: secretKey,
+		Backoff:   initialBackoff,
 		HTTPClient: &http.Client{
 			Timeout: 30 * time.Second,
 		},
@@ -45,15 +72,16 @@ func (c *Client) DoPost(url string, body interface{}, result interface{}) error 
 }
 
 func (c *Client) doWithRetry(method, url string, body interface{}, result interface{}) error {
-	backoff := initialBackoff
+	backoff := c.Backoff
 
 	for attempt := 1; attempt <= maxRetries; attempt++ {
+		c.pace()
 		err := c.do(method, url, body, result)
 		if err == nil {
 			return nil
 		}
 
-		if apiErr, ok := err.(*APIError); ok && apiErr.StatusCode == httpStatusThrottleLimited {
+		if apiErr, ok := err.(*APIError); ok && throttled(apiErr.StatusCode) {
 			slog.Warn("throttled, retrying", "attempt", attempt, "maxRetries", maxRetries, "backoff", backoff)
 			time.Sleep(backoff)
 			backoff *= 2
