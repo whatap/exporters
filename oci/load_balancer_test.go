@@ -76,7 +76,7 @@ func TestLoadBalancerExample(t *testing.T) {
 	if rec.Code != http.StatusOK || !strings.Contains(body, "oci_exporter_streams 10\n") {
 		t.Fatal("expected ten samples")
 	}
-	for _, name := range []string{"http_responses4xx_sum", "http_responses4xx_max", "http_responses5xx_sum", "http_responses5xx_max", "unhealthy_backend_servers_mean"} {
+	for _, name := range []string{"http_responses4xx_sum", "http_responses4xx_max", "http_responses5xx_sum", "http_responses5xx_max", "un_healthy_backend_servers_mean"} {
 		if strings.Count(body, "\noci_lbaas_"+name+"{") != 2 {
 			t.Errorf("missing service or backend dimension for %s", name)
 		}
