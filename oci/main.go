@@ -120,7 +120,7 @@ func run(ctx context.Context, o options, out io.Writer, logger *log.Logger) erro
 		fmt.Fprintf(out, "configuration ok: %d targets, %d queries per round, interval %s\n", len(cfg.Targets), len(jobs), cfg.Interval)
 		return nil
 	}
-	api, err := ociapi.New(ociapi.Options{Signer: signer, MaxRequestsPerSecond: cfg.MaxRequestsPerSecond})
+	api, err := ociapi.New(clientOptions(cfg, signer))
 	if err != nil {
 		return err
 	}
@@ -129,7 +129,7 @@ func run(ctx context.Context, o options, out io.Writer, logger *log.Logger) erro
 		defer cancel()
 		return listMetrics(lctx, api, cfg.Targets, out)
 	}
-	col, err := collector.New(api, jobs, collector.Options{Interval: cfg.Interval, Delay: cfg.Delay, Version: version})
+	col, err := collector.New(api, jobs, collectorOptions(cfg))
 	if err != nil {
 		return err
 	}
@@ -143,6 +143,14 @@ func run(ctx context.Context, o options, out io.Writer, logger *log.Logger) erro
 	}
 	logger.Printf("%s: listening on %s, %d queries every %s", versionLine(), ln.Addr(), len(jobs), cfg.Interval)
 	return serve(ctx, ln, col, scheduleOf(cfg), logger)
+}
+
+func clientOptions(cfg *config.Config, signer model.Signer) ociapi.Options {
+	return ociapi.Options{Signer: signer, MaxRequestsPerSecond: cfg.MaxRequestsPerSecond}
+}
+
+func collectorOptions(cfg *config.Config) collector.Options {
+	return collector.Options{Interval: cfg.Interval, Delay: cfg.Delay, Version: version}
 }
 
 // refresher is the part of the collector the serving loop needs.
@@ -162,11 +170,11 @@ func scheduleOf(cfg *config.Config) schedule {
 	return schedule{interval: cfg.Interval, delay: cfg.Delay, timeout: cfg.Timeout}
 }
 
-// next returns the start of the first round after now. The collector reads up
-// to the last interval boundary at or before now-delay, so a new point can
-// appear only when that boundary moves. Rounds begin shortly after it does,
-// whenever the process was started: a round on a free-running ticker would
-// publish every point up to one interval later. The margin of 1% of the
+// next returns when the round that follows one begun at now is due. The
+// collector reads up to the last interval boundary at or before now-delay, so
+// a new point can appear only when that boundary moves. Rounds begin shortly
+// after it does, whenever the process was started: a round on a free-running
+// ticker would publish every point up to one interval later. The margin of 1% of the
 // interval keeps a small clock step from reading the previous window again.
 func (s schedule) next(now time.Time) time.Time {
 	boundary := now.Add(-s.delay).UnixNano()/int64(s.interval) + 1
@@ -231,7 +239,9 @@ func refreshLoop(ctx context.Context, col refresher, s schedule, logger *log.Log
 		} else {
 			logger.Printf("refresh ok in %s", time.Since(started).Round(time.Millisecond))
 		}
-		wait := time.NewTimer(time.Until(s.next(time.Now())))
+		// Counted from the start of the round: when the window moved while it
+		// ran, the next round begins at once.
+		wait := time.NewTimer(time.Until(s.next(started)))
 		select {
 		case <-ctx.Done():
 			wait.Stop()

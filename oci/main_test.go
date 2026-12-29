@@ -182,20 +182,86 @@ func TestRefreshLoopStartsRoundsOnTheClock(t *testing.T) {
 	for into(time.Now(), s) < s.interval*3/4 {
 		time.Sleep(time.Millisecond)
 	}
+	runLoop(t, f, s, 5)
+	for i, at := range f.times()[1:5] { // the first round runs at once
+		if late := into(at, s); late > s.interval/2 {
+			t.Errorf("round %d began %s after the window moved", i+2, late)
+		}
+	}
+}
+
+// A long-running loop must read every window exactly once, also when rounds
+// fail, and give every round a deadline of its own.
+func TestRefreshLoopReadsEveryWindowOnce(t *testing.T) {
+	for name, failure := range map[string]error{"ok": nil, "failing": errors.New("request failed")} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			s := schedule{interval: 300 * time.Millisecond, delay: 70 * time.Millisecond, timeout: 150 * time.Millisecond}
+			f := &timedRefresher{err: failure}
+			runLoop(t, f, s, 5)
+			rounds := f.times()
+			single := 0
+			for i := 1; i < len(rounds); i++ {
+				switch windowOf(rounds[i], s) - windowOf(rounds[i-1], s) {
+				case 0:
+					t.Errorf("round %d read the window of round %d again", i+1, i)
+				case 1:
+					single++
+				}
+			}
+			if single == 0 { // a busy machine may skip some, never all
+				t.Error("every round skipped a window")
+			}
+			for i, left := range f.left {
+				if left <= 0 || left > s.timeout {
+					t.Errorf("round %d had %s left, want up to %s", i+1, left, s.timeout)
+				}
+			}
+		})
+	}
+}
+
+// A round that begins just before the window moves and ends after it must not
+// hide the new window until the next interval.
+func TestRefreshLoopReadsTheWindowThatMovedDuringARound(t *testing.T) {
+	s := schedule{interval: time.Second, delay: 70 * time.Millisecond, timeout: 900 * time.Millisecond}
+	f := &timedRefresher{hold: 200 * time.Millisecond}
+	for into(time.Now(), s) < 900*time.Millisecond {
+		time.Sleep(time.Millisecond)
+	}
+	runLoop(t, f, s, 2)
+	at := f.times()
+	if got := windowOf(at[1], s) - windowOf(at[0], s); got != 1 {
+		t.Fatalf("second round came %d windows after the first, want 1", got)
+	}
+}
+
+func TestSettingsReachTheClientAndTheCollector(t *testing.T) {
+	cfg := &config.Config{Interval: time.Hour, Delay: 7 * time.Minute, Timeout: time.Minute, MaxRequestsPerSecond: 2}
+	c := collectorOptions(cfg)
+	if c.Interval != time.Hour || c.Delay != 7*time.Minute || c.Version != version {
+		t.Errorf("collector options %+v", c)
+	}
+	if a := clientOptions(cfg, nil); a.MaxRequestsPerSecond != 2 {
+		t.Errorf("client options %+v", a)
+	}
+}
+
+func runLoop(t *testing.T, f *timedRefresher, s schedule, rounds int) {
+	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
 		refreshLoop(ctx, f, s, log.New(io.Discard, "", 0))
 	}()
-	waitFor(t, func() bool { return len(f.times()) >= 5 })
+	waitFor(t, func() bool { return len(f.times()) >= rounds })
 	cancel()
 	<-done
-	for i, at := range f.times()[1:5] { // the first round runs at once
-		if late := into(at, s); late > s.interval/2 {
-			t.Errorf("round %d began %s after the window moved", i+2, late)
-		}
-	}
+}
+
+func windowOf(at time.Time, s schedule) int64 {
+	return at.Add(-s.delay).UnixNano() / int64(s.interval)
 }
 
 // into returns how long ago the query window last moved.
@@ -205,15 +271,22 @@ func into(at time.Time, s schedule) time.Duration {
 
 type timedRefresher struct {
 	fakeRefresher
-	mu sync.Mutex
-	at []time.Time
+	err  error
+	hold time.Duration // how long every round takes
+	mu   sync.Mutex
+	at   []time.Time
+	left []time.Duration // time to the deadline at the start of the round
 }
 
-func (f *timedRefresher) Refresh(context.Context) error {
+func (f *timedRefresher) Refresh(ctx context.Context) error {
 	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.at = append(f.at, time.Now())
-	return nil
+	now := time.Now()
+	deadline, _ := ctx.Deadline()
+	f.at = append(f.at, now)
+	f.left = append(f.left, deadline.Sub(now))
+	f.mu.Unlock()
+	time.Sleep(f.hold)
+	return f.err
 }
 
 func (f *timedRefresher) times() []time.Time {

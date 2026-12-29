@@ -21,9 +21,9 @@ go build -trimpath -o oci_metrics_exporter .
 ## Configure read access
 
 1. Grant the API user only the Monitoring permissions it needs. For example, `Allow group MetricsReaders to read metrics in compartment ExampleCompartment`. Set the tenancy, user and compartment OCIDs independently. Start with a single compartment and region.
-2. Register the public half of the user's API signing key with OCI. The exporter accepts an unencrypted RSA private key in PEM format (PKCS#1 or PKCS#8, at least 2048 bits). Keep it outside the checkout, readable only by the exporter user, e.g. mode `0600`. Instance principals, session tokens and passphrase-protected keys are not supported.
+2. Register the public half of the user's API signing key with OCI. The exporter accepts an unencrypted RSA private key in PEM format (PKCS#1 or PKCS#8, at least 2048 bits). Keep it outside the checkout, owned by the user that runs the exporter, with mode `0600` or `0400`. A key that group or others can read and a symbolic link are refused. Instance principals, session tokens and passphrase-protected keys are not supported.
 3. Copy [config.example.yml](config.example.yml) to a private location, replace the sample values and set `private_key_file` to an absolute path. Use a lowercase, colon-separated fingerprint. A group- or world-writable configuration file is rejected. Keep the host clock synchronized. The service needs outbound HTTPS to `telemetry.<region>.oraclecloud.com` (commercial realm).
-4. Run the local check, then list metric names in your target region. The second command contacts OCI; the first checks syntax and parses the key, not the fingerprint match, IAM policy, connectivity or existence of any metric.
+4. As the user that runs the exporter, run the local check, then list metric names in your target region. The second command contacts OCI; the first checks syntax and parses the key, not the fingerprint match, IAM policy, connectivity or existence of any metric.
 
 ```sh
 ./oci_metrics_exporter -config.file /etc/oci_metrics_exporter/oci.yml -config.check
@@ -62,10 +62,17 @@ curl -fsS http://127.0.0.1:9108/healthz
 curl -fsS http://127.0.0.1:9108/metrics
 ```
 
-`/healthz` is process liveness only. The exporter refreshes once at startup. Later rounds follow the clock: with the default 5-minute interval and 3-minute delay they begin at minutes 3, 8, 13 and so on, a few seconds after the query window moves. Scrapes return the cached snapshot without making OCI calls. Scrape at the collection interval. A shorter scrape interval reads the same points again. Check all of these conditions before relying on a dashboard or alert:
+`/healthz` is process liveness only. The exporter refreshes once at startup. Later rounds follow the clock: with the default 5-minute interval and 3-minute delay they begin at minutes 3, 8, 13 and so on, a few seconds after the query window moves. Scrapes return the cached snapshot without making OCI calls.
+
+Every round replaces the whole snapshot, and a snapshot holds only the newest point of each stream. A point that was not scraped before the next round is lost, and no `oci_exporter_*` metric shows it. A round takes up to `collection.timeout`, so a snapshot stays up for at least `collection.interval` minus `collection.timeout`. Choose the scrape interval by what the receiving side does with a point it already has:
+
+- Prometheus ignores it. Scrape at that minimum or more often: every 3 minutes or less with the defaults.
+- WhaTap stores every read, so a repeated point counts again in `sum_over_time`, `avg_over_time` and `count_over_time`. Scrape at exactly `collection.interval`, and start the agent so that it reads halfway between two rounds. With the defaults a round ends between minutes 3 and 5 and the next begins at minute 8, so read at about minute 6:30. OpenAgent first reads one scrape interval after it starts and then keeps that offset. Check the offset again after a restart or a change of its scrape configuration.
+
+Check all of these conditions before relying on a dashboard or alert:
 
 - `oci_exporter_last_refresh_success` is 1 and `oci_exporter_last_refresh_timestamp_seconds` is recent. A job returning no streams is not an API error, so check the expected resource labels and `oci_exporter_streams` too.
-- `oci_exporter_job_error` is 0. Jobs sharing the same region, namespace, metric and statistic share the error gauge: one failure sets it to 1. Logs identify jobs by position, not resource IDs.
+- `oci_exporter_job_error` is 0. Jobs sharing the same region, namespace, metric and statistic share the error gauge: one failure sets it to 1. Logs identify jobs by position, not resource IDs, and say only `request failed`. Run `-list.metrics` with the same configuration to see the HTTP status and the OCI error code.
 - Compare a sample's value and timestamp with the same region, dimensions, interval, resolution and statistic in OCI. Each round ends on the last interval boundary at or before `now - delay`. Only the newest point from the preceding two intervals is published, with the original UTC timestamp in milliseconds. Missing points do not become zeros; this exporter does not backfill history.
 - A failed job contributes no samples. Other successful jobs remain in the new snapshot. The previous snapshot is not carried over for a failed job. Use missing-data checks separately from threshold checks.
 

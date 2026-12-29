@@ -360,6 +360,10 @@ func (c *Client) do(ctx context.Context, op, region, path string, query url.Valu
 			if errors.As(err, &uerr) {
 				err = uerr.Err
 			}
+			// net/http quotes a header it cannot parse. That text is not ours.
+			if strings.Contains(err.Error(), "ocid1.") {
+				err = errors.New("malformed response")
+			}
 			return nil, "", opError(op, fmt.Errorf("request failed: %w", err))
 		}
 

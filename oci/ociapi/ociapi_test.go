@@ -931,6 +931,21 @@ func TestLimiterSpacing(t *testing.T) {
 	}
 }
 
+// net/http quotes a Location or status line it cannot parse, and that text
+// comes from the other side.
+func TestTransportErrorDoesNotRepeatTheAnswer(t *testing.T) {
+	_, srv := serve(t, func(_ int, w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Location", "http://[ocid1.compartment.oc1..exampleuniqueid")
+		w.WriteHeader(http.StatusFound)
+	})
+	c, _, _ := newTestClient(t, srv.URL, nil)
+	_, err := c.Summarize(context.Background(), testQuery())
+	if err == nil {
+		t.Fatal("want an error")
+	}
+	assertNoLeak(t, err)
+}
+
 func TestTransportErrorDoesNotLeakURL(t *testing.T) {
 	srv := httptest.NewServer(http.NotFoundHandler())
 	base := srv.URL
